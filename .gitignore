@@ -1,0 +1,6 @@
+*.dtb
+*.img
+*.img.xz
+__pycache__/
+b866f_hardware_dump/
+swadaya-backup/

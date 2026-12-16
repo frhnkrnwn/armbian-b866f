@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2026 Farhan & Gemini Porting Team.
+ * Basis: Khadas VIM1S / Generic Amlogic Meson S4 (S905Y4)
+ * Target Board: ZTE B866F v1.1
+ * STATUS: SEMI-VERIFIED (SoC & RAM pasti, Wi-Fi/BT/PHY/GPIO masih TODO/Unverified)
+ */
+
+/dts-v1/;
+
+#include "meson-s4.dtsi"
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+/ {
+	model = "ZTE B866F v1.1";
+	compatible = "zte,b866f", "amlogic,s905y4", "amlogic,s4";
+	interrupt-parent = <&gic>;
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	aliases {
+		mmc0 = &emmc;
+		mmc1 = &sd;
+		mmc2 = &sdio;
+		rtc0 = &rtc;
+		serial0 = &uart_b;
+		ethernet0 = &ethmac;
+	};
+
+	memory@0 {
+		device_type = "memory";
+		/* Terverifikasi: RAM 2GB DDR4 */
+		reg = <0x0 0x0 0x0 0x80000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		secmon_reserved: secmon@5000000 {
+			reg = <0x0 0x05000000 0x0 0x3400000>;
+			no-map;
+		};
+	};
+
+	main_5v: regulator-main-5v {
+		compatible = "regulator-fixed";
+		regulator-name = "5V";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		regulator-always-on;
+	};
+
+	vddao_3v3: regulator-vddao-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "VDDAO_3V3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		vin-supply = <&main_5v>;
+		regulator-always-on;
+	};
+
+	vddio_ao1v8: regulator-vddio-ao1v8 {
+		compatible = "regulator-fixed";
+		regulator-name = "VDDIO_AO1V8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		vin-supply = <&vddao_3v3>;
+		regulator-always-on;
+	};
+
+	/* TODO: Verifikasi apakah B866F menggunakan skema PWM regulator VDDCPU yang sama persis dengan VIM1S */
+	vddcpu: regulator-vddcpu {
+		compatible = "pwm-regulator";
+		regulator-name = "VDDCPU";
+		regulator-min-microvolt = <689000>;
+		regulator-max-microvolt = <1049000>;
+		vin-supply = <&main_5v>;
+		pwms = <&pwm_ij 1 1500 0>;
+		pwm-dutycycle-range = <100 0>;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+};
+
+&emmc {
+	status = "okay";
+	bus-width = <8>;
+	cap-mmc-highspeed;
+	mmc-ddr-1_8v;
+	mmc-hs200-1_8v;
+	max-frequency = <200000000>;
+	non-removable;
+	disable-wp;
+};
+
+&ethmac {
+	status = "okay";
+	/* TODO: Verifikasi apakah menggunakan internal EPHY (RMII) atau chip PHY external */
+	phy-handle = <&internal_ephy>;
+	phy-mode = "rmii";
+};
+
+&sd {
+	status = "okay";
+	bus-width = <4>;
+	cap-sd-highspeed;
+	sd-uhs-sdr12;
+	sd-uhs-sdr25;
+	sd-uhs-sdr50;
+	sd-uhs-sdr104;
+	max-frequency = <200000000>;
+	disable-wp;
+	/* TODO: Verifikasi pin CD (Card Detect) slot microSD fisik unit */
+};
+
+&sdio {
+	status = "disabled";
+	/* TODO: Chip Wi-Fi belum terverifikasi dari unit fisik Farhan (bisa Realtek/Broadcom/Amlogic) */
+};
+
+&uart_b {
+	status = "okay";
+};
+
+/* TODO USB: label &usb tidak ada di meson-s4.dtsi mainline yang dicek Aji.
+   Node USB B866F wajib diambil dari DTB stock/devmfc, jangan mengarang label. */
