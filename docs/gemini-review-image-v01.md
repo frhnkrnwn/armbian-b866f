@@ -20,3 +20,8 @@ Image **bisa di-flash via Rufus** ke USB karena struktur partisi FAT dan modifik
 
 **Saran Perbaikan Cepat:**
 Ganti `dtb_img` di `box-b866f.config` menjadi `dtb-${release}/amlogic/meson-s4-s905y4-t95w2.dtb` agar sesuai dengan basis S905Y4 aslinya.
+
+## Koreksi Aji atas review Gemini
+- DTB ap201 bukan karangan Aji: config resmi devmfc `box-s905y4_generic.config` di image asli memang memakai `meson-s4-s905w2-ap201.dtb`. Itu jalur generic maintainer untuk box S905Y4 tak dikenal, jadi tetap pilihan utama.
+- DTB t95w2 adalah fallback board spesifik S905Y4 yang sudah dites devmfc di T95 W2. Config `board/box-b866f_t95.config` ditambahkan; ganti `box=b866f` jadi `box=b866f_t95` di boot.config partisi BOOT jika generic gagal boot/LAN.
+- DTS custom repo memang belum di-compile ke image v0.1, statusnya skeleton porting. Image v0.1 memakai DTB devmfc yang sudah ada, bukan DTS karangan.
