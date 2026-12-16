@@ -7,6 +7,7 @@ import urllib.request
 import json
 import glob
 import time
+import re
 
 def run_cmd(cmd, check=True, capture=False):
     if capture:
@@ -16,7 +17,15 @@ def run_cmd(cmd, check=True, capture=False):
         except subprocess.CalledProcessError as e:
             return e.stdout.strip() + "\n" + e.stderr.strip()
     else:
-        return subprocess.run(cmd, check=check).returncode
+        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+        try:
+            return subprocess.run(cmd, check=check, env=env).returncode
+        except subprocess.CalledProcessError as e:
+            print(f"[ERROR] Perintah gagal ({e.returncode}): {' '.join(cmd)}")
+            return e.returncode
+        except FileNotFoundError:
+            print(f"[ERROR] Perintah tidak ditemukan: {cmd[0]}")
+            return 127
 
 def check_root():
     if os.geteuid() != 0:
@@ -51,6 +60,7 @@ echo "============================================================"
         return
     
     motd_path = "/etc/update-motd.d/99-swadaya"
+    os.makedirs(os.path.dirname(motd_path), exist_ok=True)
     with open(motd_path, "w") as f:
         f.write(motd_content)
     os.chmod(motd_path, 0o755)
@@ -85,6 +95,9 @@ def cmd_governor(args):
             print(f"[Dry-Run] Akan mengubah governor ke: {target_gov}")
             return
         
+        if avail and target_gov not in avail.split():
+            print(f"[ERROR] Governor '{target_gov}' tidak tersedia. Pilihan: {avail}")
+            return
         print(f"Mengubah governor ke {target_gov} untuk semua core...")
         for g_path in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
             try:
@@ -92,7 +105,7 @@ def cmd_governor(args):
                     f.write(target_gov)
             except Exception as e:
                 print(f"Gagal menulis ke {g_path}: {e}")
-        print("[OK] Governor diubah.")
+        print("[OK] Governor diubah (berlaku sampai reboot, tidak persisten).")
 
 def cmd_zram(args):
     if "status" in args or not any(a in ["install", "--yes"] for a in args):
@@ -116,9 +129,7 @@ def cmd_zram(args):
 
 def cmd_expand_rootfs(args):
     print("--- Expand Rootfs Info ---")
-    print("Perangkat ini menggunakan USB Boot. Pastikan partisi USB Anda yang diperbesar.")
-    print("Peringatan: JANGAN sentuh eMMC internal (mmcblk0)!")
-    
+    print("Hanya buat root di flashdisk USB (/dev/sdXN). eMMC/microSD (mmcblk) ditolak demi keamanan.")
     root_dev = ""
     try:
         with open("/proc/mounts", "r") as f:
@@ -129,21 +140,38 @@ def cmd_expand_rootfs(args):
                     break
     except Exception:
         pass
-    
     print(f"Mount root saat ini : {root_dev}")
-    print("Perintah yang akan dijalankan: resize2fs", root_dev)
-    
+    m = re.fullmatch(r"(/dev/sd[a-z]+)(\d+)", root_dev or "")
+    if not m:
+        print("[PERINGATAN] Root bukan partisi USB /dev/sdXN. Batalkan demi keamanan eMMC.")
+        print("Catatan: image devmfc biasanya sudah expand rootfs otomatis pas first boot.")
+        return
+    disk, part_no = m.group(1), m.group(2)
+    print(f"Rencana: besarkan partisi {part_no} di {disk} sampai penuh, lalu resize2fs {root_dev}.")
     if "--yes" not in args:
-        print("[Dry-Run] Tambahkan --yes untuk mengeksekusi resize2fs.")
+        print("[Dry-Run] Tambahkan --yes untuk mengeksekusi.")
         return
-    
-    if not root_dev.startswith("/dev/sd") and not root_dev.startswith("/dev/nvme") and not "sd" in root_dev:
-        print("[PERINGATAN] Perangkat root tidak terlihat seperti USB/SCSI standard! Batalkan demi keamanan eMMC.")
+    before = shutil.disk_usage("/").total
+    if shutil.which("growpart"):
+        rc = run_cmd(["growpart", disk, part_no], check=False)
+        if rc not in (0, 1):  # growpart rc=1 bisa berarti sudah penuh (NOCHANGE)
+            print("[ERROR] growpart gagal, resize2fs tidak dijalankan.")
+            return
+    elif shutil.which("parted"):
+        rc = run_cmd(["parted", "-s", disk, "resizepart", part_no, "100%"], check=False)
+        if rc != 0:
+            print("[ERROR] parted resizepart gagal, resize2fs tidak dijalankan.")
+            return
+    else:
+        print("[ERROR] growpart/parted tidak ada. Install dulu: apt-get install -y cloud-guest-utils")
         return
-
-    print(f"[*] Mengeksekusi resize2fs pada {root_dev}...")
-    run_cmd(["resize2fs", root_dev])
-    print("[OK] Rootfs berhasil diperbesar.")
+    run_cmd(["partprobe", disk], check=False)
+    if run_cmd(["resize2fs", root_dev], check=False) != 0:
+        print("[ERROR] resize2fs gagal.")
+        return
+    after = shutil.disk_usage("/").total
+    print(f"[OK] Rootfs: {before // 2**30}GB -> {after // 2**30}GB"
+          + (" (sudah penuh dari awal, kemungkinan first-boot devmfc sudah expand)" if after <= before else ""))
 
 def cmd_fail2ban(args):
     if "--yes" not in args:
@@ -233,10 +261,11 @@ def cmd_install_extra(args):
             run_cmd(["docker", "volume", "create", "uptime-kuma"])
             run_cmd(["docker", "run", "-d", "-p", "3001:3001", "--name", "uptime-kuma", "--restart=always", "-v", "uptime-kuma:/app/data", "louislam/uptime-kuma:1"])
         elif app == "filebrowser":
-            run_cmd(["docker", "run", "-d", "-p", "80:80", "--name", "filebrowser", "--restart=always", "-v", "/srv:/srv", "filebrowser/filebrowser:s6"])
+            run_cmd(["docker", "run", "-d", "-p", "8081:80", "--name", "filebrowser", "--restart=always", "-v", "/srv:/srv", "filebrowser/filebrowser:s6"])
         elif app == "qbittorrent":
             run_cmd(["docker", "run", "-d", "-p", "8080:8080", "-p", "6881:6881", "-p", "6881:6881/udp", "--name", "qbittorrent", "--restart=always", "-v", "/srv/qbittorrent:/config", "-v", "/srv/downloads:/downloads", "linuxserver/qbittorrent:latest"])
-        print(f"[OK] {app} berhasil diinstal via Docker.")
+        ports = {"portainer": "9443 (https)", "uptime-kuma": "3001", "filebrowser": "8081", "qbittorrent": "8080"}
+        print(f"[OK] {app} jalan via Docker, buka http://<IP-STB>:{ports.get(app, '')}")
 
     elif app in ["nginx", "mariadb", "nodejs", "yt-dlp"]:
         if not has_yes:
