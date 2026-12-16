@@ -1,0 +1,4 @@
+# Bedah Gemini Ultra (share 16 Des 2026)
+Sumber: https://share.gemini.google/Zk3W975ZENmF
+Temuan penting: installer AdGuard config salah URL/-s, hostname --yes bocor, unit tailscaled, extras silent failure/guard arm64/zram diam/expand UUID, filebrowser tidak persisten, qbittorrent OOM, dashboard token bypass reverse proxy + single-thread, DEBIAN_FRONTEND, port53 systemd-resolved, backup SSH key/AdGuard bengkak, risiko MAC acak, end0, CasaOS NetworkManager bentrok networkd, DNS statis, RAM-log flashdisk, governor persisten, MAC kunci, proteksi eMMC read-only, konsolidasi CLI, helper upgrade kernel devmfc.
+Patch awal Aji: URL AdGuard resmi, tailscaled, Name=eth* end*, hostname filter --yes, filebrowser persisten, qbittorrent memory/PUID/TZ, ThreadingHTTPServer, backup AdGuard yaml saja. Sisanya antre patch v0.4 sebelum trial.

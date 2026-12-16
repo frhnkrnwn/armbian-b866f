@@ -168,7 +168,7 @@ def cmd_network(args):
             return
 
         networkd_conf = f"""[Match]
-Name=eth*
+Name=eth* end*
 
 [Network]
 Address={ip_addr}
@@ -189,6 +189,7 @@ DNS={dns}
             print(f"[ERROR] Gagal menulis konfigurasi networkd: {e}")
 
 def cmd_hostname(args):
+    args=[a for a in args if a!='--yes']
     if len(args) < 1:
         print(f"Hostname saat ini: {platform.node()}")
         return
@@ -273,7 +274,7 @@ def install_adguard():
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".sh")
     tmp.close()
     try:
-        urllib.request.urlretrieve("https://static.adguard.com/adguardhome/install.sh", tmp.name)
+        urllib.request.urlretrieve("https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/master/scripts/install.sh", tmp.name)
         ok, _, _ = run_cmd(["sh", tmp.name, "-s"])
         report(ok, "Install AdGuard Home")
     finally:
@@ -344,7 +345,7 @@ def cmd_install(args):
 
 def cmd_services():
     print("=== SERVICES STATUS ===")
-    svcs = ["docker", "AdGuardHome", "tailscale", "ssh"]
+    svcs = ["docker", "AdGuardHome", "tailscaled", "ssh"]
     for s in svcs:
         _, out, _ = run_cmd(["systemctl", "is-active", s], check=False)
         print(f"Service {s:15}: {out}")

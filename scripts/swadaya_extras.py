@@ -261,9 +261,9 @@ def cmd_install_extra(args):
             run_cmd(["docker", "volume", "create", "uptime-kuma"])
             run_cmd(["docker", "run", "-d", "-p", "3001:3001", "--name", "uptime-kuma", "--restart=always", "-v", "uptime-kuma:/app/data", "louislam/uptime-kuma:1"])
         elif app == "filebrowser":
-            run_cmd(["docker", "run", "-d", "-p", "8081:80", "--name", "filebrowser", "--restart=always", "-v", "/srv:/srv", "filebrowser/filebrowser:s6"])
+            run_cmd(["docker", "run", "-d", "-p", "8081:80", "--name", "filebrowser", "--restart=always", "-v", "/srv:/srv", "-v", "/srv/filebrowser/database:/database", "-v", "/srv/filebrowser/config:/config", "filebrowser/filebrowser:s6"])
         elif app == "qbittorrent":
-            run_cmd(["docker", "run", "-d", "-p", "8080:8080", "-p", "6881:6881", "-p", "6881:6881/udp", "--name", "qbittorrent", "--restart=always", "-v", "/srv/qbittorrent:/config", "-v", "/srv/downloads:/downloads", "linuxserver/qbittorrent:latest"])
+            run_cmd(["docker", "run", "-d", "-p", "8080:8080", "-p", "6881:6881", "-p", "6881:6881/udp", "--name", "qbittorrent", "--restart=always", "--memory=512m", "-e", "PUID=1000", "-e", "PGID=1000", "-e", "TZ=Asia/Jakarta", "-v", "/srv/qbittorrent:/config", "-v", "/srv/downloads:/downloads", "linuxserver/qbittorrent:latest"])
         ports = {"portainer": "9443 (https)", "uptime-kuma": "3001", "filebrowser": "8081", "qbittorrent": "8080"}
         print(f"[OK] {app} jalan via Docker, buka http://<IP-STB>:{ports.get(app, '')}")
 

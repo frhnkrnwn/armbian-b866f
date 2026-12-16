@@ -488,7 +488,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
-    targets = ["/etc/ssh", "/opt/AdGuardHome", "/etc/tailscale"]
+    targets = ["/etc/ssh", "/opt/AdGuardHome/AdGuardHome.yaml", "/etc/tailscale"]
     existing_targets = [t for t in targets if Path(t).exists()]
 
     if not existing_targets:
@@ -669,7 +669,7 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     DashboardHandler.allow_lan = allow_lan
 
     server_address = (host, port)
-    httpd = http.server.HTTPServer(server_address, DashboardHandler)
+    httpd = http.server.ThreadingHTTPServer(server_address, DashboardHandler)
     print(f"[*] Dashboard berjalan di http://{host}:{port}")
     if allow_lan:
         print("[*] Akses LAN diizinkan dengan validasi token.")
