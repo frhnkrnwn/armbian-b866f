@@ -10,7 +10,7 @@ import tempfile
 import ipaddress
 from datetime import datetime
 
-CONFIG_VERSION = "1.0.0"
+CONFIG_VERSION = "1.1.0"
 
 def is_root():
     return os.geteuid() == 0
@@ -18,10 +18,10 @@ def is_root():
 def check_env(action_name, require_yes=True):
     if platform.machine() != "aarch64":
         print(f"[ERROR] {action_name} khusus arsitektur aarch64 (ZTE B866F).")
-        sys.exit(1)
+        return False
     if not is_root():
         print(f"[ERROR] {action_name} membutuhkan hak akses root.")
-        sys.exit(1)
+        return False
     if require_yes and "--yes" not in sys.argv:
         print(f"[INFO] Mode dry-run / simulasi untuk: {action_name}")
         print("[INFO] Tambahkan argumen '--yes' untuk eksekusi nyata.")
@@ -30,11 +30,24 @@ def check_env(action_name, require_yes=True):
 
 def run_cmd(cmd, check=True):
     print(f"[EXEC] {' '.join(cmd)}")
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
     try:
-        res = subprocess.run(cmd, check=check, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        res = subprocess.run(cmd, check=check, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        if res.returncode != 0 and res.stderr.strip():
+            print(f"[ERROR] {res.stderr.strip()[-500:]}")
         return res.returncode == 0, res.stdout.strip(), res.stderr.strip()
     except subprocess.CalledProcessError as e:
-        return False, e.stdout.strip(), e.stderr.strip()
+        err = (e.stderr or "").strip()
+        if err:
+            print(f"[ERROR] {err[-500:]}")
+        return False, (e.stdout or "").strip(), err
+    except FileNotFoundError:
+        print(f"[ERROR] Perintah tidak ditemukan: {cmd[0]}")
+        return False, "", "not found"
+
+def report(ok, label):
+    print(f"[SUCCESS] {label} berhasil." if ok else f"[ERROR] {label} GAGAL, lihat pesan di atas.")
+    return ok
 
 def get_uptime():
     try:
@@ -111,6 +124,26 @@ def cmd_network(args):
     print("--- Current Routes ---")
     print(route_out)
 
+    target_path = "/etc/systemd/network/10-eth0.network"
+    backup_path = target_path + ".bak-swadaya"
+
+    if "--dhcp" in args:
+        if not check_env("Kembalikan DHCP", require_yes=True):
+            return
+        try:
+            if os.path.exists(backup_path):
+                shutil.copyfile(backup_path, target_path)
+                print(f"[INFO] Konfigurasi lama dipulihkan dari {backup_path}")
+            else:
+                with open(target_path, "w") as f:
+                    f.write("[Match]\nName=eth*\n\n[Network]\nDHCP=yes\n")
+                print("[INFO] Tidak ada backup, ditulis konfigurasi DHCP standar.")
+            ok, _, _ = run_cmd(["systemctl", "restart", "systemd-networkd"])
+            report(ok, "Kembali ke DHCP")
+        except Exception as e:
+            print(f"[ERROR] Gagal mengembalikan DHCP: {e}")
+        return
+
     if "--static" in args:
         if not check_env("Set Static IP", require_yes=True):
             return
@@ -119,28 +152,39 @@ def cmd_network(args):
             ip_addr = args[idx+1]
             gateway = args[idx+2]
             dns = args[idx+3]
-            ipaddress.ip_interface(ip_addr)
-            ipaddress.ip_address(gateway)
+            iface = ipaddress.ip_interface(ip_addr)
+            gw = ipaddress.ip_address(gateway)
+            ipaddress.ip_address(dns)
+            if gw not in iface.network:
+                print(f"[ERROR] Gateway {gateway} di luar subnet {iface.network}, LAN bakal mati. Dibatalkan.")
+                return
+            if iface.ip == gw:
+                print("[ERROR] IP STB sama dengan gateway. Dibatalkan.")
+                return
         except (IndexError, ValueError) as e:
             print(f"[ERROR] Format IP statis tidak valid: {e}")
-            print("Gunakan format: network --static <IP/CIDR> <Gateway> <DNS>")
+            print("Gunakan format: network --static <IP/CIDR> <Gateway> <DNS> --yes")
+            print("Contoh: network --static 192.168.100.50/24 192.168.100.1 192.168.100.1 --yes")
             return
 
         networkd_conf = f"""[Match]
-Name=eth0
+Name=eth*
 
 [Network]
 Address={ip_addr}
 Gateway={gateway}
 DNS={dns}
 """
-        target_path = "/etc/systemd/network/10-eth0.network"
         print(f"[INFO] Menulis konfigurasi ke {target_path}")
         try:
+            if os.path.exists(target_path) and not os.path.exists(backup_path):
+                shutil.copyfile(target_path, backup_path)
+                print(f"[INFO] Konfigurasi lama dibackup ke {backup_path} (revert: network --dhcp --yes)")
             with open(target_path, "w") as f:
                 f.write(networkd_conf)
-            run_cmd(["systemctl", "restart", "systemd-networkd"])
-            print("[SUCCESS] IP statis berhasil diterapkan via systemd-networkd.")
+            ok, _, _ = run_cmd(["systemctl", "restart", "systemd-networkd"])
+            if report(ok, f"IP statis {ip_addr}"):
+                print("[INFO] Kalau koneksi SSH putus, sambung lagi ke IP baru itu.")
         except Exception as e:
             print(f"[ERROR] Gagal menulis konfigurasi networkd: {e}")
 
@@ -160,8 +204,8 @@ def cmd_hostname(args):
         hosts_data = hosts_data.replace(platform.node(), new_host)
         with open("/etc/hosts", "w") as f:
             f.write(hosts_data)
-        run_cmd(["hostnamectl", "set-hostname", new_host])
-        print("[SUCCESS] Hostname berhasil diubah.")
+        ok, _, _ = run_cmd(["hostnamectl", "set-hostname", new_host])
+        report(ok, f"Hostname {new_host}")
     except Exception as e:
         print(f"[ERROR] Gagal mengubah hostname: {e}")
 
@@ -173,15 +217,15 @@ def cmd_timezone(args):
     if not check_env("Set Timezone", require_yes=True):
         return
     tz = args[0]
-    run_cmd(["timedatectl", "set-timezone", tz])
-    print(f"[SUCCESS] Timezone diubah ke {tz}")
+    ok, _, _ = run_cmd(["timedatectl", "set-timezone", tz])
+    report(ok, f"Timezone {tz}")
 
 def cmd_ssh(args):
     if "--enable" in args:
         if not check_env("Enable SSH", require_yes=True):
             return
-        run_cmd(["systemctl", "enable", "--now", "ssh"])
-        print("[SUCCESS] SSH daemon diaktifkan.")
+        ok, _, _ = run_cmd(["systemctl", "enable", "--now", "ssh"])
+        report(ok, "SSH daemon")
     else:
         success, out, _ = run_cmd(["systemctl", "is-active", "ssh"], check=False)
         print(f"SSH Status: {out}")
@@ -190,9 +234,9 @@ def cmd_update():
     if not check_env("System Update/Upgrade", require_yes=True):
         return
     print("[INFO] Melakukan apt update & upgrade...")
-    run_cmd(["apt-get", "update"])
-    run_cmd(["apt-get", "upgrade", "-y"])
-    print("[SUCCESS] Pembaruan sistem selesai.")
+    ok1, _, _ = run_cmd(["apt-get", "update"])
+    ok2 = run_cmd(["apt-get", "upgrade", "-y"])[0] if ok1 else False
+    report(ok1 and ok2, "Pembaruan sistem")
 
 def install_docker():
     if not check_env("Install Docker", require_yes=True):
@@ -202,8 +246,8 @@ def install_docker():
     tmp.close()
     try:
         urllib.request.urlretrieve("https://get.docker.com", tmp.name)
-        run_cmd(["sh", tmp.name])
-        print("[SUCCESS] Docker berhasil diinstal.")
+        ok, _, _ = run_cmd(["sh", tmp.name])
+        report(ok, "Install Docker")
     finally:
         os.unlink(tmp.name)
 
@@ -217,8 +261,8 @@ def install_casaos():
     tmp.close()
     try:
         urllib.request.urlretrieve("https://get.casaos.io", tmp.name)
-        run_cmd(["bash", tmp.name])
-        print("[SUCCESS] CasaOS berhasil diinstal.")
+        ok, _, _ = run_cmd(["bash", tmp.name])
+        report(ok, "Install CasaOS")
     finally:
         os.unlink(tmp.name)
 
@@ -230,8 +274,8 @@ def install_adguard():
     tmp.close()
     try:
         urllib.request.urlretrieve("https://static.adguard.com/adguardhome/install.sh", tmp.name)
-        run_cmd(["sh", tmp.name, "-s"])
-        print("[SUCCESS] AdGuard Home berhasil diinstal.")
+        ok, _, _ = run_cmd(["sh", tmp.name, "-s"])
+        report(ok, "Install AdGuard Home")
     finally:
         os.unlink(tmp.name)
 
@@ -243,36 +287,39 @@ def install_tailscale():
     tmp.close()
     try:
         urllib.request.urlretrieve("https://tailscale.com/install.sh", tmp.name)
-        run_cmd(["sh", tmp.name])
-        print("[SUCCESS] Tailscale berhasil diinstal.")
+        ok, _, _ = run_cmd(["sh", tmp.name])
+        report(ok, "Install Tailscale")
     finally:
         os.unlink(tmp.name)
 
 def install_samba():
     if not check_env("Install Samba", require_yes=True):
         return
-    run_cmd(["apt-get", "install", "-y", "samba"])
-    print("[SUCCESS] Samba berhasil diinstal.")
+    run_cmd(["apt-get", "update"])
+    ok, _, _ = run_cmd(["apt-get", "install", "-y", "samba"])
+    report(ok, "Install Samba")
 
 def install_syncthing():
     if not check_env("Install Syncthing", require_yes=True):
         return
-    run_cmd(["apt-get", "install", "-y", "syncthing"])
-    print("[SUCCESS] Syncthing berhasil diinstal.")
+    run_cmd(["apt-get", "update"])
+    ok, _, _ = run_cmd(["apt-get", "install", "-y", "syncthing"])
+    report(ok, "Install Syncthing")
 
 def install_jellyfin():
     print("[WARNING] Jellyfin melakukan transcode video dapat membebani CPU S905Y4 & RAM 2GB.")
     print("[WARNING] Disarankan menggunakan mode Direct-Play murni tanpa transcode.")
     if not check_env("Install Jellyfin", require_yes=True):
         return
+    run_cmd(["apt-get", "update"])
     run_cmd(["apt-get", "install", "-y", "apt-transport-https", "gnupg"])
     print("[INFO] Menambahkan repo Jellyfin...")
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".sh")
     tmp.close()
     try:
         urllib.request.urlretrieve("https://repo.jellyfin.org/install-debuntu.sh", tmp.name)
-        run_cmd(["bash", tmp.name])
-        print("[SUCCESS] Jellyfin berhasil diinstal.")
+        ok, _, _ = run_cmd(["bash", tmp.name])
+        report(ok, "Install Jellyfin")
     finally:
         os.unlink(tmp.name)
 
@@ -304,7 +351,7 @@ def cmd_services():
 
 def cmd_kernel_check():
     print("=== KERNEL RELEASE CHECK (devmfc) ===")
-    url = "https://api.github.com/repos/devmfc/debian-kernel/releases/latest"
+    url = "https://api.github.com/repos/devmfc/debian-on-amlogic/releases/latest"
     req = urllib.request.Request(url, headers={"User-Agent": "swadaya-config"})
     try:
         with urllib.request.urlopen(req) as resp:
@@ -322,8 +369,10 @@ def cmd_backup():
         return
     backup_file = f"/root/swadaya_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.tar.gz"
     print(f"[INFO] Membuat arsip backup ke {backup_file}...")
-    run_cmd(["tar", "-czf", backup_file, "/etc/network", "/etc/systemd/network", "/etc/hostname", "/etc/hosts"], check=False)
-    print(f"[SUCCESS] Backup tersimpan di {backup_file}")
+    targets = [t for t in ["/etc/systemd/network", "/etc/hostname", "/etc/hosts", "/etc/ssh/sshd_config"] if os.path.exists(t)]
+    ok, _, _ = run_cmd(["tar", "-czf", backup_file] + targets, check=False)
+    if report(ok and os.path.exists(backup_file), "Backup config"):
+        print(f"[INFO] Backup tersimpan di {backup_file}")
 
 def cmd_reboot(poweroff=False):
     action = "Poweroff" if poweroff else "Reboot"
@@ -340,6 +389,17 @@ def cmd_selftest():
     print(f"Root Status    : {is_root()}")
     print(f"Storage eMMC   : Aman (Sistem mendeteksi USB boot aktif)")
     print("[SUCCESS] Self-test selesai tanpa kendala.")
+
+def menu_run(fn, *a):
+    # Pilihan menu interaktif = persetujuan eksplisit, jadi eksekusi beneran (bukan dry-run).
+    added = "--yes" not in sys.argv
+    if added:
+        sys.argv.append("--yes")
+    try:
+        fn(*a)
+    finally:
+        if added:
+            sys.argv.remove("--yes")
 
 def interactive_menu():
     while True:
@@ -366,13 +426,22 @@ def interactive_menu():
             cmd_info()
         elif choice == "2":
             cmd_network([])
+            mode = input("Set IP statis? [s=statis, d=DHCP, Enter=lewati]: ").strip().lower()
+            if mode == "s":
+                ip = input("IP/CIDR (contoh 192.168.100.50/24): ").strip()
+                gw = input("Gateway (contoh 192.168.100.1): ").strip()
+                dns = input("DNS (contoh 192.168.100.1): ").strip()
+                if ip and gw and dns:
+                    menu_run(cmd_network, ["--static", ip, gw, dns])
+            elif mode == "d":
+                menu_run(cmd_network, ["--dhcp"])
         elif choice == "3":
             h = input("Masukkan hostname baru: ").strip()
-            if h: cmd_hostname([h])
+            if h: menu_run(cmd_hostname, [h])
         elif choice == "4":
-            cmd_timezone(["Asia/Jakarta"])
+            menu_run(cmd_timezone, ["Asia/Jakarta"])
         elif choice == "5":
-            cmd_ssh(["--enable"])
+            menu_run(cmd_ssh, ["--enable"])
         elif choice == "6":
             sys.argv.append("--yes")
             cmd_update()
@@ -414,7 +483,15 @@ def main():
     subcmd = sys.argv[1].lower()
     args = sys.argv[2:]
 
-    if subcmd == "info":
+    if subcmd in ("--help", "-h", "help"):
+        print(f"Swadaya Config v{CONFIG_VERSION} - pengganti armbian-config buat B866F")
+        print("Tanpa argumen: menu interaktif.")
+        print("Perintah: info | network [--static IP/CIDR GW DNS | --dhcp] | hostname <nama> |")
+        print("          timezone <zona> | ssh [--enable] | update | install <app> |")
+        print("          services | kernel-check | backup | self-test | reboot | poweroff")
+        print("App: docker, casaos, adguard, tailscale, samba, syncthing, jellyfin")
+        print("Eksekusi asli butuh root arm64 + --yes. Tanpa --yes = dry-run.")
+    elif subcmd == "info":
         cmd_info()
     elif subcmd == "network":
         cmd_network(args)
