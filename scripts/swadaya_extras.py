@@ -9,23 +9,42 @@ import glob
 import time
 import re
 
+EXTRAS_VERSION = "1.2.0"
+
 def run_cmd(cmd, check=True, capture=False):
     if capture:
         try:
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=check)
+            res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=check)
             return res.stdout.strip()
         except subprocess.CalledProcessError as e:
             return e.stdout.strip() + "\n" + e.stderr.strip()
     else:
         env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
         try:
-            return subprocess.run(cmd, check=check, env=env).returncode
+            return subprocess.run(cmd, stdin=subprocess.DEVNULL, check=check, env=env).returncode
         except subprocess.CalledProcessError as e:
             print(f"[ERROR] Perintah gagal ({e.returncode}): {' '.join(cmd)}")
             return e.returncode
         except FileNotFoundError:
             print(f"[ERROR] Perintah tidak ditemukan: {cmd[0]}")
             return 127
+
+def must(cmd):
+    """Jalankan perintah; True hanya kalau rc=0. Pemanggil wajib berhenti kalau False."""
+    return run_cmd(cmd, check=False) == 0
+
+def apt_install(*pkgs):
+    return must(["apt-get", "update"]) and must(["apt-get", "install", "-y", *pkgs])
+
+def root_device():
+    try:
+        for line in open("/proc/mounts"):
+            parts = line.split()
+            if len(parts) > 1 and parts[1] == "/":
+                return os.path.realpath(parts[0]) if parts[0].startswith("/dev/") else parts[0]
+    except OSError:
+        pass
+    return ""
 
 def check_root():
     if os.geteuid() != 0:
@@ -50,6 +69,8 @@ echo " Uptime     : $(uptime -p)"
 echo " Load Avg   : $(cat /proc/loadavg | awk '{print $1, $2, $3}')"
 echo " RAM Usage  : $(free -m | awk 'NR==2{printf \"%.2f%% (%s/%s MB)\", $3*100/$2, $3, $2}')"
 echo " Disk Root  : $(df -h / | awk 'NR==2{print $5 \" used (\" $3 \"/\" $2 \")\"}')"
+echo " IP LAN     : $(hostname -I 2>/dev/null | awk '{print $1}')"
+echo " Root Dev   : $(awk '$2=="/" {print $1}' /proc/mounts)"
 if [ -f /sys/class/thermal/thermal_zone0/temp ]; then
   echo " Suhu CPU   : $(cat /sys/class/thermal/thermal_zone0/temp | awk '{printf \"%.1f C\\n\", $1/1000}')"
 fi
@@ -99,47 +120,60 @@ def cmd_governor(args):
             print(f"[ERROR] Governor '{target_gov}' tidak tersedia. Pilihan: {avail}")
             return
         print(f"Mengubah governor ke {target_gov} untuk semua core...")
+        failed = 0
         for g_path in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
             try:
                 with open(g_path, "w") as f:
                     f.write(target_gov)
             except Exception as e:
+                failed += 1
                 print(f"Gagal menulis ke {g_path}: {e}")
-        print("[OK] Governor diubah (berlaku sampai reboot, tidak persisten).")
+        if failed:
+            print("[ERROR] Sebagian core gagal diubah, berhenti.")
+            return
+        unit = "[Unit]\nDescription=Swadaya CPU governor\nAfter=multi-user.target\n[Service]\nType=oneshot\n"
+        for g_path in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
+            unit += f"ExecStart=/bin/sh -c 'echo {target_gov} > {g_path}'\n"
+        unit += "[Install]\nWantedBy=multi-user.target\n"
+        try:
+            with open("/etc/systemd/system/swadaya-governor.service", "w") as fh:
+                fh.write(unit)
+        except OSError as e:
+            print(f"[ERROR] Governor jalan sekarang tapi gagal bikin unit persisten: {e}")
+            return
+        if not (must(["systemctl", "daemon-reload"]) and must(["systemctl", "enable", "swadaya-governor.service"])):
+            print("[ERROR] Governor diubah sekarang, tapi unit persisten gagal diaktifkan.")
+            return
+        print("[OK] Governor diubah dan persisten lewat swadaya-governor.service.")
 
 def cmd_zram(args):
-    if "status" in args or not any(a in ["install", "--yes"] for a in args):
+    if "status" in args:
         print("Status ZRAM:")
         run_cmd(["zramctl"], check=False)
         return
-
-    if "install" in args:
-        if "--yes" not in args:
-            print("[Dry-Run] Akan menginstal dan mengonfigurasi zram-tools.")
-            return
-        print("[*] Menginstal zram-tools...")
-        run_cmd(["apt-get", "update"])
-        run_cmd(["apt-get", "install", "-y", "zram-tools"])
-        
-        cfg = "ALGO=lz4\nPERCENT=50\n"
-        with open("/etc/default/zramswap", "w") as f:
-            f.write(cfg)
-        run_cmd(["systemctl", "restart", "zramswap"])
-        print("[OK] zram-tools terpasang dan dikonfigurasi (50% RAM, lz4).")
+    if "--yes" not in args:
+        print("[Dry-Run] Akan menginstal zram-tools (50% RAM, lz4) + sysctl tuning ZRAM.")
+        print("Status ZRAM saat ini:")
+        run_cmd(["zramctl"], check=False)
+        return
+    print("[*] Menginstal zram-tools...")
+    if not apt_install("zram-tools"):
+        print("[ERROR] Install zram-tools gagal.")
+        return
+    with open("/etc/default/zramswap", "w") as f:
+        f.write("ALGO=lz4\nPERCENT=50\n")
+    with open("/etc/sysctl.d/99-swadaya-zram.conf", "w") as f:
+        f.write("vm.swappiness=100\nvm.page-cluster=0\nvm.vfs_cache_pressure=50\n")
+    run_cmd(["sysctl", "--system"], check=False)
+    if not must(["systemctl", "restart", "zramswap"]):
+        print("[ERROR] zramswap gagal restart.")
+        return
+    print("[OK] zram-tools terpasang (50% RAM, lz4) + sysctl tuning.")
 
 def cmd_expand_rootfs(args):
     print("--- Expand Rootfs Info ---")
     print("Hanya buat root di flashdisk USB (/dev/sdXN). eMMC/microSD (mmcblk) ditolak demi keamanan.")
-    root_dev = ""
-    try:
-        with open("/proc/mounts", "r") as f:
-            for line in f:
-                parts = line.split()
-                if parts[1] == "/":
-                    root_dev = parts[0]
-                    break
-    except Exception:
-        pass
+    root_dev = root_device()
     print(f"Mount root saat ini : {root_dev}")
     m = re.fullmatch(r"(/dev/sd[a-z]+)(\d+)", root_dev or "")
     if not m:
@@ -157,14 +191,15 @@ def cmd_expand_rootfs(args):
         if rc not in (0, 1):  # growpart rc=1 bisa berarti sudah penuh (NOCHANGE)
             print("[ERROR] growpart gagal, resize2fs tidak dijalankan.")
             return
-    elif shutil.which("parted"):
-        rc = run_cmd(["parted", "-s", disk, "resizepart", part_no, "100%"], check=False)
-        if rc != 0:
-            print("[ERROR] parted resizepart gagal, resize2fs tidak dijalankan.")
-            return
     else:
-        print("[ERROR] growpart/parted tidak ada. Install dulu: apt-get install -y cloud-guest-utils")
-        return
+        print("[*] growpart belum ada, install cloud-guest-utils dulu (parted -s gagal di partisi online).")
+        if not apt_install("cloud-guest-utils") or not shutil.which("growpart"):
+            print("[ERROR] cloud-guest-utils/growpart gagal dipasang, berhenti.")
+            return
+        rc = run_cmd(["growpart", disk, part_no], check=False)
+        if rc not in (0, 1):
+            print("[ERROR] growpart gagal, resize2fs tidak dijalankan.")
+            return
     run_cmd(["partprobe", disk], check=False)
     if run_cmd(["resize2fs", root_dev], check=False) != 0:
         print("[ERROR] resize2fs gagal.")
@@ -178,9 +213,9 @@ def cmd_fail2ban(args):
         print("[Dry-Run] Akan menginstal dan mengaktifkan fail2ban.")
         return
     print("[*] Menginstal fail2ban...")
-    run_cmd(["apt-get", "update"])
-    run_cmd(["apt-get", "install", "-y", "fail2ban"])
-    run_cmd(["systemctl", "enable", "--now", "fail2ban"])
+    if not (apt_install("fail2ban") and must(["systemctl", "enable", "--now", "fail2ban"])):
+        print("[ERROR] Fail2ban gagal dipasang/diaktifkan.")
+        return
     print("[OK] Fail2ban aktif.")
 
 def cmd_unattended_upgrades(args):
@@ -188,9 +223,9 @@ def cmd_unattended_upgrades(args):
         print("[Dry-Run] Akan menginstal unattended-upgrades.")
         return
     print("[*] Menginstal unattended-upgrades...")
-    run_cmd(["apt-get", "update"])
-    run_cmd(["apt-get", "install", "-y", "unattended-upgrades"])
-    run_cmd(["dpkg-reconfigure", "-f", "noninteractive", "unattended-upgrades"])
+    if not (apt_install("unattended-upgrades") and must(["dpkg-reconfigure", "-f", "noninteractive", "unattended-upgrades"])):
+        print("[ERROR] Unattended-upgrades gagal.")
+        return
     print("[OK] Unattended-upgrades dikonfigurasi.")
 
 def cmd_health(args):
@@ -212,8 +247,11 @@ def cmd_health(args):
 
     print("\n[4] Ringkasan Dmesg Error:")
     dmesg_out = run_cmd(["dmesg", "--level=err,crit,alert,emerg"], check=False, capture=True)
-    lines = dmesg_out.splitlines()
-    if not lines or lines[0] == "":
+    if "Operation not permitted" in dmesg_out or "Permission denied" in dmesg_out:
+        print("dmesg butuh root di Debian 13 (kernel.dmesg_restrict=1), jalankan health sebagai root.")
+        return
+    lines = [l for l in dmesg_out.splitlines() if l.strip()]
+    if not lines:
         print("Tidak ada error kritis di dmesg.")
     else:
         for l in lines[-10:]: # Tampilkan 10 baris terakhir error
@@ -225,8 +263,9 @@ def cmd_speedtest_lan(args):
         print("iperf3 belum terpasang.")
         if "--yes" in args:
             print("Menginstal iperf3...")
-            run_cmd(["apt-get", "update"])
-            run_cmd(["apt-get", "install", "-y", "iperf3"])
+            if not apt_install("iperf3"):
+                print("[ERROR] Install iperf3 gagal.")
+                return
         else:
             print("Jalankan dengan --yes untuk menginstal iperf3.")
             return
@@ -254,16 +293,20 @@ def cmd_install_extra(args):
             print(f"[Dry-Run] Akan menjalankan container Docker untuk {app}")
             return
 
-        if app == "portainer":
-            run_cmd(["docker", "volume", "create", "portainer_data"])
-            run_cmd(["docker", "run", "-d", "-p", "8000:8000", "-p", "9443:9443", "--name", "portainer", "--restart=always", "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", "portainer_data:/data", "portainer/portainer-ce:latest"])
-        elif app == "uptime-kuma":
-            run_cmd(["docker", "volume", "create", "uptime-kuma"])
-            run_cmd(["docker", "run", "-d", "-p", "3001:3001", "--name", "uptime-kuma", "--restart=always", "-v", "uptime-kuma:/app/data", "louislam/uptime-kuma:1"])
-        elif app == "filebrowser":
-            run_cmd(["docker", "run", "-d", "-p", "8081:80", "--name", "filebrowser", "--restart=always", "-v", "/srv:/srv", "-v", "/srv/filebrowser/database:/database", "-v", "/srv/filebrowser/config:/config", "filebrowser/filebrowser:s6"])
-        elif app == "qbittorrent":
-            run_cmd(["docker", "run", "-d", "-p", "8080:8080", "-p", "6881:6881", "-p", "6881:6881/udp", "--name", "qbittorrent", "--restart=always", "--memory=512m", "-e", "PUID=1000", "-e", "PGID=1000", "-e", "TZ=Asia/Jakarta", "-v", "/srv/qbittorrent:/config", "-v", "/srv/downloads:/downloads", "linuxserver/qbittorrent:latest"])
+        cmds = {
+            "portainer": [["docker", "volume", "create", "portainer_data"],
+                          ["docker", "run", "-d", "-p", "8000:8000", "-p", "9443:9443", "--name", "portainer", "--restart=always", "-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", "portainer_data:/data", "portainer/portainer-ce:latest"]],
+            "uptime-kuma": [["docker", "volume", "create", "uptime-kuma"],
+                            ["docker", "run", "-d", "-p", "3001:3001", "--name", "uptime-kuma", "--restart=always", "-v", "uptime-kuma:/app/data", "louislam/uptime-kuma:1"]],
+            "filebrowser": [["docker", "run", "-d", "-p", "8081:80", "--name", "filebrowser", "--restart=always", "-v", "/srv:/srv", "-v", "/srv/filebrowser/database:/database", "-v", "/srv/filebrowser/config:/config", "filebrowser/filebrowser:s6"]],
+            "qbittorrent": [["docker", "run", "-d", "-p", "8080:8080", "-p", "6881:6881", "-p", "6881:6881/udp", "--name", "qbittorrent", "--restart=always", "--memory=512m", "-e", "PUID=1000", "-e", "PGID=1000", "-e", "TZ=Asia/Jakarta", "-v", "/srv/qbittorrent:/config", "-v", "/srv/downloads:/downloads", "linuxserver/qbittorrent:latest"]],
+        }[app]
+        for d in ("/srv/filebrowser/database", "/srv/filebrowser/config", "/srv/qbittorrent", "/srv/downloads"):
+            os.makedirs(d, exist_ok=True)
+        for cmd in cmds:
+            if not must(cmd):
+                print(f"[ERROR] {app} gagal jalan (nama container/port bentrok?). Tidak diklaim sukses.")
+                return
         ports = {"portainer": "9443 (https)", "uptime-kuma": "3001", "filebrowser": "8081", "qbittorrent": "8080"}
         print(f"[OK] {app} jalan via Docker, buka http://<IP-STB>:{ports.get(app, '')}")
 
@@ -272,20 +315,18 @@ def cmd_install_extra(args):
             print(f"[Dry-Run] Akan menginstal {app} via apt.")
             return
         
-        run_cmd(["apt-get", "update"])
+        ok = False
         if app == "nginx":
-            run_cmd(["apt-get", "install", "-y", "nginx"])
-            run_cmd(["systemctl", "enable", "--now", "nginx"])
+            ok = apt_install("nginx") and must(["systemctl", "enable", "--now", "nginx"])
         elif app == "mariadb":
-            run_cmd(["apt-get", "install", "-y", "mariadb-server"])
-            run_cmd(["systemctl", "enable", "--now", "mariadb"])
+            ok = apt_install("mariadb-server") and must(["systemctl", "enable", "--now", "mariadb"])
         elif app == "nodejs":
-            run_cmd(["apt-get", "install", "-y", "nodejs", "npm"])
+            ok = apt_install("nodejs", "npm")
         elif app == "yt-dlp":
-            if shutil.which("pip3"):
-                run_cmd(["pip3", "install", "--break-system-packages", "yt-dlp"])
-            else:
-                run_cmd(["apt-get", "install", "-y", "yt-dlp"])
+            ok = must(["pip3", "install", "--break-system-packages", "yt-dlp"]) if shutil.which("pip3") else apt_install("yt-dlp")
+        if not ok:
+            print(f"[ERROR] {app} gagal dipasang.")
+            return
         print(f"[OK] {app} terpasang.")
     else:
         print(f"App tidak dikenal: {app}")
@@ -314,14 +355,66 @@ WantedBy=timers.target
     with open("/etc/systemd/system/weekly-reboot.timer", "w") as f:
         f.write(timer_content)
 
-    run_cmd(["systemctl", "daemon-reload"])
-    run_cmd(["systemctl", "enable", "--now", "weekly-reboot.timer"])
+    if not (must(["systemctl", "daemon-reload"]) and must(["systemctl", "enable", "--now", "weekly-reboot.timer"])):
+        print("[ERROR] Timer reboot mingguan gagal diaktifkan.")
+        return
     print("[OK] Jadwal reboot mingguan aktif.")
+
+def cmd_flash_protect(args):
+    """Setara armbian-ramlog: log volatile + batas log Docker, biar flashdisk USB awet."""
+    if "--yes" not in args:
+        print("[Dry-Run] journald volatile 32M, log Docker max 10m x2, sysctl tuning ZRAM.")
+        return
+    os.makedirs("/etc/systemd/journald.conf.d", exist_ok=True)
+    with open("/etc/systemd/journald.conf.d/99-swadaya.conf", "w") as f:
+        f.write("[Journal]\nStorage=volatile\nRuntimeMaxUse=32M\n")
+    with open("/etc/sysctl.d/99-swadaya-zram.conf", "w") as f:
+        f.write("vm.swappiness=100\nvm.page-cluster=0\nvm.vfs_cache_pressure=50\n")
+    run_cmd(["sysctl", "--system"], check=False)
+    daemon = "/etc/docker/daemon.json"
+    if os.path.isdir("/etc/docker"):
+        cfg = {}
+        if os.path.exists(daemon):
+            try:
+                cfg = json.load(open(daemon))
+            except Exception:
+                print("[PERINGATAN] daemon.json rusak, tidak ditimpa. Batas log Docker dilewati.")
+                cfg = None
+        if cfg is not None:
+            cfg.setdefault("log-driver", "json-file")
+            cfg["log-opts"] = {"max-size": "10m", "max-file": "2"}
+            with open(daemon, "w") as f:
+                json.dump(cfg, f, indent=2)
+            print("[INFO] Batas log Docker ditulis, berlaku setelah docker restart.")
+    if not must(["systemctl", "restart", "systemd-journald"]):
+        print("[ERROR] journald gagal restart, config tetap tertulis buat boot berikutnya.")
+        return
+    print("[OK] Flash-protect aktif (RAM-log journald + batas log Docker + sysctl).")
+
+def cmd_protect_emmc(args):
+    """Kunci eMMC internal read-only. HANYA kalau root di USB /dev/sdX (microSD juga mmcblk!)."""
+    root_dev = root_device()
+    print(f"Root device: {root_dev}")
+    if not re.fullmatch(r"/dev/sd[a-z]+\d+", root_dev or ""):
+        print("[ERROR] Root bukan USB /dev/sdXN. Rule mmcblk DITOLAK biar tidak mengunci root sendiri.")
+        return
+    if "--yes" not in args:
+        print("[Dry-Run] Akan pasang udev rule eMMC (mmcblk) read-only + ignore automount.")
+        return
+    with open("/etc/udev/rules.d/99-swadaya-protect-emmc.rules", "w") as f:
+        f.write('KERNEL=="mmcblk*", SUBSYSTEM=="block", ATTR{ro}="1", ENV{UDISKS_IGNORE}="1"\n')
+    if not must(["udevadm", "control", "--reload-rules"]):
+        print("[ERROR] udev rule tertulis tapi reload gagal, berlaku setelah reboot.")
+        return
+    run_cmd(["udevadm", "trigger", "--subsystem-match=block"], check=False)
+    print("[OK] eMMC internal dikunci read-only. EBS/Android aman dari salah tulis.")
 
 def cmd_self_test(args):
     print("=== Self-Test Swadaya Extras ===")
     print(f"Python Version : {sys.version.split()[0]}")
+    print(f"Extras Version : {EXTRAS_VERSION}")
     print(f"Architecture   : {os.uname().machine} (ARM64 expected: {is_arm64()})")
+    print(f"Root Device    : {root_device()}")
     print(f"Root User      : {os.geteuid() == 0}")
     print(f"OS Release     :")
     if os.path.exists("/etc/os-release"):
@@ -341,14 +434,17 @@ def main():
     banner()
     if len(sys.argv) < 2:
         print("Penggunaan: python3 swadaya_extras.py <subcommand> [opsi] [--yes]")
-        print("Subcommand: motd, governor, zram, expand-rootfs, fail2ban, unattended-upgrades, health, speedtest-lan, install-extra, schedule-reboot, self-test")
+        print("Subcommand: motd, governor, zram, expand-rootfs, fail2ban, unattended-upgrades, health, speedtest-lan, install-extra, schedule-reboot, flash-protect, protect-emmc, self-test")
         sys.exit(1)
 
     subcmd = sys.argv[1]
     args = sys.argv[2:]
 
-    # Cek root untuk perintah yang butuh modifikasi sistem
-    if subcmd not in ["health", "self-test", "speedtest-lan"] and "--yes" in args:
+    # Eksekusi asli (--yes) wajib root + arm64, termasuk speedtest-lan yang apt install.
+    if "--yes" in args and subcmd not in ["health", "self-test"]:
+        if not is_arm64():
+            print(f"[ERROR] --yes khusus aarch64 (B866F), mesin ini {os.uname().machine}. Dibatalkan.")
+            sys.exit(1)
         check_root()
 
     commands = {
@@ -362,6 +458,8 @@ def main():
         "speedtest-lan": cmd_speedtest_lan,
         "install-extra": cmd_install_extra,
         "schedule-reboot": cmd_schedule_reboot,
+        "flash-protect": cmd_flash_protect,
+        "protect-emmc": cmd_protect_emmc,
         "self-test": cmd_self_test,
     }
 

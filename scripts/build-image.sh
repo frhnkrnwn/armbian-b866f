@@ -13,12 +13,13 @@ mkdir -p x/box-config
 7z x -y -ox boot.fat boot.config >/dev/null
 sed -i 's/^#box=s905y4_generic/box=b866f/' x/boot.config
 cp ../board/box-b866f.config x/box-config/box-b866f.config
-cp ../scripts/swadaya_server.py x/swadaya_server.py
+cp ../board/box-b866f_t95.config x/box-config/box-b866f_t95.config
+cp ../scripts/swadaya_server.py ../scripts/swadaya_config.py ../scripts/swadaya_extras.py x/
 .venv/bin/python - <<'PY'
 from pyfatfs.PyFatFS import PyFatFS
 import pathlib
 fs=PyFatFS("boot-patched.fat")
-for src,dst in [("x/boot.config","/boot.config"),("x/box-config/box-b866f.config","/box-config/box-b866f.config"),("x/swadaya_server.py","/swadaya_server.py")]:
+for src,dst in [("x/boot.config","/boot.config"),("x/box-config/box-b866f.config","/box-config/box-b866f.config"),("x/box-config/box-b866f_t95.config","/box-config/box-b866f_t95.config"),("x/swadaya_server.py","/swadaya_server.py"),("x/swadaya_config.py","/swadaya_config.py"),("x/swadaya_extras.py","/swadaya_extras.py")]:
     with fs.open(dst,"wb") as f: f.write(pathlib.Path(src).read_bytes())
 fs.close()
 PY

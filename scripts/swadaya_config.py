@@ -8,9 +8,11 @@ import urllib.request
 import json
 import tempfile
 import ipaddress
+import re
+import glob
 from datetime import datetime
 
-CONFIG_VERSION = "1.1.0"
+CONFIG_VERSION = "1.2.0"
 
 def is_root():
     return os.geteuid() == 0
@@ -32,7 +34,7 @@ def run_cmd(cmd, check=True):
     print(f"[EXEC] {' '.join(cmd)}")
     env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
     try:
-        res = subprocess.run(cmd, check=check, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        res = subprocess.run(cmd, check=check, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
         if res.returncode != 0 and res.stderr.strip():
             print(f"[ERROR] {res.stderr.strip()[-500:]}")
         return res.returncode == 0, res.stdout.strip(), res.stderr.strip()
@@ -48,6 +50,17 @@ def run_cmd(cmd, check=True):
 def report(ok, label):
     print(f"[SUCCESS] {label} berhasil." if ok else f"[ERROR] {label} GAGAL, lihat pesan di atas.")
     return ok
+
+def download(url, dest, timeout=60):
+    req = urllib.request.Request(url, headers={"User-Agent": "swadaya-config"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as out:
+        shutil.copyfileobj(resp, out)
+
+def lan_iface():
+    for pat in ("/sys/class/net/eth*", "/sys/class/net/end*"):
+        for path in sorted(glob.glob(pat)):
+            return os.path.basename(path)
+    return None
 
 def get_uptime():
     try:
@@ -78,10 +91,11 @@ def get_temp():
     return "N/A"
 
 def get_lan_speed():
-    if not os.path.exists("/sys/class/net/eth0"):
-        return "N/A"
+    iface = lan_iface()
+    if not iface:
+        return "N/A (eth*/end* tidak ditemukan)"
     try:
-        with open("/sys/class/net/eth0/speed", "r") as f:
+        with open(f"/sys/class/net/{iface}/speed", "r") as f:
             speed = f.read().strip()
             return f"{speed} Mbps" if speed != "-1" else "Link Down"
     except Exception:
@@ -167,6 +181,20 @@ def cmd_network(args):
             print("Contoh: network --static 192.168.100.50/24 192.168.100.1 192.168.100.1 --yes")
             return
 
+        _, nm_out, _ = run_cmd(["systemctl", "is-active", "NetworkManager"], check=False)
+        if nm_out.strip() == "active":
+            print("[PERINGATAN] NetworkManager aktif (mis. habis CasaOS) dan bisa bentrok dengan systemd-networkd.")
+            print("[PERINGATAN] Kalau IP statis tertimpa DHCP setelah reboot, matikan NM atau set eth unmanaged.")
+        iface = lan_iface()
+        mac = ""
+        if iface:
+            try:
+                mac = open(f"/sys/class/net/{iface}/address").read().strip()
+            except OSError:
+                mac = ""
+        link_block = f"\n[Link]\nMACAddress={mac}\n" if re.fullmatch(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", mac or "") else ""
+        if link_block:
+            print(f"[INFO] MAC {iface} dikunci ke {mac} biar tidak acak tiap reboot.")
         networkd_conf = f"""[Match]
 Name=eth* end*
 
@@ -174,7 +202,7 @@ Name=eth* end*
 Address={ip_addr}
 Gateway={gateway}
 DNS={dns}
-"""
+{link_block}"""
         print(f"[INFO] Menulis konfigurasi ke {target_path}")
         try:
             if os.path.exists(target_path) and not os.path.exists(backup_path):
@@ -196,21 +224,33 @@ def cmd_hostname(args):
     if not check_env("Set Hostname", require_yes=True):
         return
     new_host = args[0]
+    if not re.fullmatch(r"[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", new_host):
+        print(f"[ERROR] Hostname tidak valid (RFC-1123): {new_host}")
+        return
     print(f"[INFO] Mengubah hostname menjadi: {new_host}")
     try:
         with open("/etc/hostname", "w") as f:
             f.write(new_host + "\n")
-        with open("/etc/hosts", "r") as f:
-            hosts_data = f.read()
-        hosts_data = hosts_data.replace(platform.node(), new_host)
+        lines = []
+        replaced = False
+        if os.path.exists("/etc/hosts"):
+            with open("/etc/hosts", "r") as f:
+                for line in f:
+                    if line.startswith("127.0.1.1"):
+                        lines.append(f"127.0.1.1 {new_host}\n"); replaced = True
+                    else:
+                        lines.append(line)
+        if not replaced:
+            lines.append(f"127.0.1.1 {new_host}\n")
         with open("/etc/hosts", "w") as f:
-            f.write(hosts_data)
+            f.writelines(lines)
         ok, _, _ = run_cmd(["hostnamectl", "set-hostname", new_host])
         report(ok, f"Hostname {new_host}")
     except Exception as e:
         print(f"[ERROR] Gagal mengubah hostname: {e}")
 
 def cmd_timezone(args):
+    args = [a for a in args if a != "--yes"]
     if len(args) < 1:
         _, tz_out, _ = run_cmd(["timedatectl", "show", "--property=Timezone", "--value"], check=False)
         print(f"Timezone saat ini: {tz_out}")
@@ -246,7 +286,7 @@ def install_docker():
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".sh")
     tmp.close()
     try:
-        urllib.request.urlretrieve("https://get.docker.com", tmp.name)
+        download("https://get.docker.com", tmp.name)
         ok, _, _ = run_cmd(["sh", tmp.name])
         report(ok, "Install Docker")
     finally:
@@ -255,13 +295,14 @@ def install_docker():
 def install_casaos():
     print("[WARNING] CasaOS membutuhkan resource RAM yang besar.")
     print("[WARNING] Perangkat ZTE B866F ini memiliki keterbatasan RAM 2GB.")
+    print("[WARNING] Installer CasaOS bisa memasang NetworkManager yang bentrok dengan systemd-networkd/IP statis.")
     if not check_env("Install CasaOS", require_yes=True):
         return
     print("[INFO] Mengunduh installer CasaOS...")
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".sh")
     tmp.close()
     try:
-        urllib.request.urlretrieve("https://get.casaos.io", tmp.name)
+        download("https://get.casaos.io", tmp.name)
         ok, _, _ = run_cmd(["bash", tmp.name])
         report(ok, "Install CasaOS")
     finally:
@@ -270,12 +311,25 @@ def install_casaos():
 def install_adguard():
     if not check_env("Install AdGuard Home", require_yes=True):
         return
+    _, res_out, _ = run_cmd(["systemctl", "is-active", "systemd-resolved"], check=False)
+    if res_out.strip() == "active":
+        print("[INFO] systemd-resolved aktif: matikan DNSStubListener biar port 53 bebas buat AdGuard.")
+        try:
+            os.makedirs("/etc/systemd/resolved.conf.d", exist_ok=True)
+            with open("/etc/systemd/resolved.conf.d/swadaya-adguard.conf", "w") as fh:
+                fh.write("[Resolve]\nDNSStubListener=no\n")
+            if os.path.islink("/etc/resolv.conf") and "stub-resolv.conf" in os.readlink("/etc/resolv.conf"):
+                os.unlink("/etc/resolv.conf")
+                os.symlink("/run/systemd/resolve/resolv.conf", "/etc/resolv.conf")
+            run_cmd(["systemctl", "restart", "systemd-resolved"], check=False)
+        except OSError as e:
+            print(f"[PERINGATAN] Gagal atur systemd-resolved: {e}. AdGuard bisa gagal bind port 53.")
     print("[INFO] Mengunduh installer resmi AdGuard Home...")
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".sh")
     tmp.close()
     try:
-        urllib.request.urlretrieve("https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/master/scripts/install.sh", tmp.name)
-        ok, _, _ = run_cmd(["sh", tmp.name, "-s"])
+        download("https://raw.githubusercontent.com/AdguardTeam/AdGuardHome/master/scripts/install.sh", tmp.name)
+        ok, _, _ = run_cmd(["sh", tmp.name, "-v"])
         report(ok, "Install AdGuard Home")
     finally:
         os.unlink(tmp.name)
@@ -287,7 +341,7 @@ def install_tailscale():
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".sh")
     tmp.close()
     try:
-        urllib.request.urlretrieve("https://tailscale.com/install.sh", tmp.name)
+        download("https://tailscale.com/install.sh", tmp.name)
         ok, _, _ = run_cmd(["sh", tmp.name])
         report(ok, "Install Tailscale")
     finally:
@@ -318,8 +372,8 @@ def install_jellyfin():
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".sh")
     tmp.close()
     try:
-        urllib.request.urlretrieve("https://repo.jellyfin.org/install-debuntu.sh", tmp.name)
-        ok, _, _ = run_cmd(["bash", tmp.name])
+        download("https://repo.jellyfin.org/install-debuntu.sh", tmp.name)
+        ok, _, _ = run_cmd(["bash", tmp.name, "-y"])
         report(ok, "Install Jellyfin")
     finally:
         os.unlink(tmp.name)
@@ -355,7 +409,7 @@ def cmd_kernel_check():
     url = "https://api.github.com/repos/devmfc/debian-on-amlogic/releases/latest"
     req = urllib.request.Request(url, headers={"User-Agent": "swadaya-config"})
     try:
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:
             data = json.loads(resp.read().decode())
             print(f"Latest Release Tag : {data.get('tag_name')}")
             print(f"Release Name       : {data.get('name')}")
@@ -388,7 +442,15 @@ def cmd_selftest():
     print(f"OS Platform    : {platform.platform()}")
     print(f"Machine        : {platform.machine()}")
     print(f"Root Status    : {is_root()}")
-    print(f"Storage eMMC   : Aman (Sistem mendeteksi USB boot aktif)")
+    root_dev = "?"
+    try:
+        for line in open("/proc/mounts"):
+            parts = line.split()
+            if len(parts) > 1 and parts[1] == "/":
+                root_dev = parts[0]; break
+    except OSError:
+        pass
+    print(f"Root device    : {root_dev} ({'USB /dev/sdX' if root_dev.startswith('/dev/sd') else 'BUKAN USB sdX, cek manual'})")
     print("[SUCCESS] Self-test selesai tanpa kendala.")
 
 def menu_run(fn, *a):
@@ -444,32 +506,24 @@ def interactive_menu():
         elif choice == "5":
             menu_run(cmd_ssh, ["--enable"])
         elif choice == "6":
-            sys.argv.append("--yes")
-            cmd_update()
-            sys.argv.remove("--yes")
+            menu_run(cmd_update)
         elif choice == "7":
             print("Pilihan: docker, casaos, adguard, tailscale, samba, syncthing, jellyfin")
             app = input("Masukkan nama aplikasi: ").strip()
             if app:
-                sys.argv.append("--yes")
-                cmd_install([app])
-                sys.argv.remove("--yes")
+                menu_run(cmd_install, [app])
         elif choice == "8":
             cmd_services()
         elif choice == "9":
             cmd_kernel_check()
         elif choice == "10":
-            sys.argv.append("--yes")
-            cmd_backup()
-            sys.argv.remove("--yes")
+            menu_run(cmd_backup)
         elif choice == "11":
             cmd_selftest()
         elif choice == "12":
-            sys.argv.append("--yes")
-            cmd_reboot(False)
+            menu_run(cmd_reboot, False)
         elif choice == "13":
-            sys.argv.append("--yes")
-            cmd_reboot(True)
+            menu_run(cmd_reboot, True)
         elif choice == "0":
             print("Keluar. Terima kasih.")
             break

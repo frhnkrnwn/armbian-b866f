@@ -26,22 +26,26 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 HOSTNAME_WANT = "swadaya-server"
 TIMEZONE_WANT = "Asia/Jakarta"
 
 
 def run_cmd(cmd: List[str], timeout: int = 5, env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
     """Menjalankan subprocess secara aman tanpa shell=True."""
+    merged_env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    if env:
+        merged_env.update(env)
     try:
         res = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             timeout=timeout,
             check=False,
-            env=env,
+            env=merged_env,
         )
         return res.returncode, res.stdout.strip(), res.stderr.strip()
     except FileNotFoundError:
@@ -367,8 +371,11 @@ def cmd_first_boot(_args: argparse.Namespace) -> int:
 def check_port_53() -> bool:
     """Cek apakah port 53 sedang digunakan."""
     code, out, _ = run_cmd(["ss", "-tuln"])
-    if code == 0:
-        if ":53 " in out or " 53 " in out:
+    if code != 0:
+        return False
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and re.search(r":53$", parts[4]):
             return True
     return False
 
@@ -495,6 +502,9 @@ def cmd_backup(args: argparse.Namespace) -> int:
         print("[GAGAL] Tidak ada folder target backup yang ditemukan (/etc/ssh, /opt/AdGuardHome, /etc/tailscale).", file=sys.stderr)
         return 1
 
+    if str(Path(args.dest).resolve()).startswith("/boot"):
+        print("[GAGAL] Tujuan backup di /boot (FAT32) ditolak, bisa memenuhi partisi boot.", file=sys.stderr)
+        return 1
     dest_dir = Path(args.dest)
     dest_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -504,9 +514,11 @@ def cmd_backup(args: argparse.Namespace) -> int:
     print(f"[*] Membuat arsip backup ke: {backup_filename}")
 
     try:
-        with tarfile.open(backup_filename, "w:gz") as tar:
+        fd = os.open(backup_filename, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz") as tar:
             for t in existing_targets:
                 tar.add(t, arcname=os.path.basename(t))
+        os.chmod(backup_filename, 0o600)
         print(f"[+] Backup berhasil dibuat: {backup_filename}")
         return 0
     except Exception as e:
@@ -522,8 +534,11 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
         client_ip = self.client_address[0]
         is_local = client_ip in ["127.0.0.1", "::1", "localhost"]
 
+        forwarded = bool(self.headers.get("X-Forwarded-For") or self.headers.get("X-Real-IP"))
+        if forwarded:
+            is_local = False  # di belakang reverse proxy, 127.0.0.1 bukan bukti lokal
         if not is_local:
-            if not self.allow_lan:
+            if not self.allow_lan and not forwarded:
                 self.send_error(403, "Akses ditolak: Dashboard hanya mengizinkan localhost.")
                 return
             if not self.token:
@@ -531,6 +546,8 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
                 return
             
             auth_header = self.headers.get("X-Token", "")
+            if not auth_header and self.headers.get("Authorization", "").startswith("Bearer "):
+                auth_header = self.headers.get("Authorization")[7:]
             query_token = ""
             if "?" in self.path:
                 from urllib.parse import parse_qs, urlparse
@@ -657,7 +674,7 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     allow_lan = args.allow_lan
     token = os.environ.get("SWADAYA_DASHBOARD_TOKEN", "")
 
-    if host != "127.0.0.1" and host != "localhost":
+    if host not in ("127.0.0.1", "::1", "localhost"):
         if not allow_lan:
             print(f"[GAGAL] Bind ke non-localhost ({host}) ditolak kecuali menggunakan flag --allow-lan dan env SWADAYA_DASHBOARD_TOKEN terisi.", file=sys.stderr)
             return 1
@@ -669,7 +686,13 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     DashboardHandler.allow_lan = allow_lan
 
     server_address = (host, port)
-    httpd = http.server.ThreadingHTTPServer(server_address, DashboardHandler)
+    server_cls = http.server.ThreadingHTTPServer
+    if ":" in host:
+        import socket
+        class ServerV6(http.server.ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+        server_cls = ServerV6
+    httpd = server_cls(server_address, DashboardHandler)
     print(f"[*] Dashboard berjalan di http://{host}:{port}")
     if allow_lan:
         print("[*] Akses LAN diizinkan dengan validasi token.")
