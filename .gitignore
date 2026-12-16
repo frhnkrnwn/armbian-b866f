@@ -4,3 +4,6 @@
 __pycache__/
 b866f_hardware_dump/
 swadaya-backup/
+build/
+*.img
+*.img.xz
