@@ -20,6 +20,7 @@ from pyfatfs.PyFatFS import PyFatFS
 import pathlib
 fs=PyFatFS("boot-patched.fat")
 for src,dst in [("x/boot.config","/boot.config"),("x/box-config/box-b866f.config","/box-config/box-b866f.config"),("x/box-config/box-b866f_t95.config","/box-config/box-b866f_t95.config"),("x/swadaya_server.py","/swadaya_server.py"),("x/swadaya_config.py","/swadaya_config.py"),("x/swadaya_extras.py","/swadaya_extras.py")]:
+    if fs.exists(dst): fs.remove(dst)  # pyfatfs wb di file lama bisa korup (FREE_CLUSTER)
     with fs.open(dst,"wb") as f: f.write(pathlib.Path(src).read_bytes())
 fs.close()
 PY
