@@ -29,14 +29,17 @@ HOOK = b"run b866f_usbtry;"
 
 def adb(args, *cmd, check=True, binary=False):
     full = ["adb"] + (["-s", args.serial] if args.serial else []) + list(cmd)
-    r = subprocess.run(full, capture_output=True)
+    r = subprocess.run(full, capture_output=True, timeout=30)
     if check and r.returncode != 0:
         sys.exit(f"GAGAL: {' '.join(full)}\n{r.stderr.decode(errors='replace')}")
     return r.stdout if binary else r.stdout.decode(errors="replace").replace("\r", "")
 
 
 def su(args, cmd):
-    return adb(args, "shell", f"su -c '{cmd}'")
+    out = adb(args, "shell", f"su -c '{cmd}; echo __RC__$?'")
+    if "__RC__0" not in out:
+        sys.exit(f"GAGAL perintah root: {cmd}\n{out}")
+    return out.replace("__RC__0", "")
 
 
 def parse_env(blk):
@@ -56,8 +59,12 @@ def build_env(env):
 
 
 def read_env(args, out):
-    su(args, f"dd if=/dev/block/env of={TMP}/b866f_env.img bs=64k count=2 2>/dev/null; chmod 644 {TMP}/b866f_env.img")
-    adb(args, "pull", f"{TMP}/b866f_env.img", out)
+    tmp_f = f"{TMP}/b866f_env_{os.getpid()}.img"
+    su(args, f"rm -f {tmp_f} && test ! -L {tmp_f} && dd if=/dev/block/env of={tmp_f} bs=64k count=2 2>/dev/null && chmod 600 {tmp_f}")
+    try:
+        adb(args, "pull", tmp_f, out)
+    finally:
+        su(args, f"rm -f {tmp_f}")
     d = open(out, "rb").read()
     if len(d) != 2 * ENV_SIZE:
         sys.exit(f"GAGAL: ukuran env {len(d)} (harus {2 * ENV_SIZE})")
@@ -65,8 +72,12 @@ def read_env(args, out):
 
 
 def write_env(args, path):
-    adb(args, "push", path, f"{TMP}/b866f_env_new.img")
-    su(args, f"dd if={TMP}/b866f_env_new.img of=/dev/block/env bs=64k conv=fsync 2>/dev/null; sync")
+    tmp_f = f"{TMP}/b866f_env_new_{os.getpid()}.img"
+    adb(args, "push", path, tmp_f)
+    try:
+        su(args, f"test -f {tmp_f} && test ! -L {tmp_f} && dd if={tmp_f} of=/dev/block/env bs=64k count=2 conv=fsync 2>/dev/null && sync")
+    finally:
+        su(args, f"rm -f {tmp_f}")
 
 
 def check_device(args):
@@ -75,17 +86,22 @@ def check_device(args):
     plat = adb(args, "shell", "getprop ro.board.platform").strip()
     if plat != "s4":
         sys.exit(f"GAGAL: platform '{plat}', bukan Amlogic S4 (S905Y4). Installer ini khusus ZTE B866F.")
+    dt_info = su(args, "cat /proc/device-tree/compatible 2>/dev/null; echo; cat /proc/device-tree/model 2>/dev/null").replace("\x00", " ").strip()
+    if not dt_info or "amlogic,s4" not in dt_info.lower():
+        sys.exit(f"GAGAL (fail-closed): /proc/device-tree tidak mengonfirmasi SoC amlogic,s4 ({dt_info!r}).")
     # GUARD MODEL (tambahan Swadaya): platform s4 saja tidak cukup, B866V2FA juga s4.
     ident = " ".join(adb(args, "shell", f"getprop {p}").strip() for p in
                      ("ro.product.model", "ro.product.device", "ro.product.name",
                       "ro.build.product", "ro.boot.hardware")).upper()
-    if "B866V2" in ident or "V2FA" in ident:
-        sys.exit(f"GAGAL: terdeteksi B866V2FA ({ident}). Installer hook B866F DILARANG di B866V2FA.")
+    combined_ident = f"{ident} {dt_info.upper()}"
+    if "B866V2" in combined_ident or "V2FA" in combined_ident:
+        sys.exit(f"GAGAL: terdeteksi B866V2FA ({combined_ident}). Installer hook B866F DILARANG di B866V2FA.")
     if "B866F" not in ident:
         sys.exit(f"GAGAL: model tidak terkonfirmasi B866F ({ident}). Dibatalkan demi keamanan, "
                  "cek manual dulu sebelum lanjut.")
-    if "/dev/block/env" not in su(args, "ls /dev/block/env"):
-        sys.exit("GAGAL: partisi /dev/block/env tidak ditemukan")
+    env_sz = su(args, "test -b /dev/block/env && blockdev --getsize64 /dev/block/env").strip()
+    if not env_sz.isdigit() or int(env_sz) < 2 * ENV_SIZE:
+        sys.exit(f"GAGAL: /dev/block/env bukan block device valid atau ukuran terlalu kecil ({env_sz!r}).")
 
 
 def main():
@@ -93,6 +109,7 @@ def main():
     ap.add_argument("-s", "--serial", help="serial/IP adb, mis. 192.168.1.21:5555")
     ap.add_argument("--restore", metavar="BACKUP.img", help="kembalikan env dari file backup")
     ap.add_argument("--status", action="store_true", help="cek status hook saja")
+    ap.add_argument("--yes", action="store_true", help="eksekusi penulisan nyata ke /dev/block/env (tanpa ini = dry-run)")
     args = ap.parse_args()
 
     check_device(args)
@@ -100,10 +117,17 @@ def main():
 
     if args.restore:
         d = open(args.restore, "rb").read()
-        if len(d) != 2 * ENV_SIZE or parse_env(d[:ENV_SIZE]) is None:
-            sys.exit("GAGAL: file backup tidak valid")
+        if len(d) != 2 * ENV_SIZE or parse_env(d[:ENV_SIZE]) is None or parse_env(d[ENV_SIZE:]) is None:
+            sys.exit("GAGAL: file backup tidak valid (ukuran/CRC kedua salinan)")
+        if not args.yes:
+            print(f"[DRY-RUN] Backup {args.restore} tervalidasi. Tambahkan '--yes' untuk menulis ke /dev/block/env.")
+            return
         read_env(args, f"b866f-env-sebelum-restore-{stamp}.img")
         write_env(args, args.restore)
+        check = read_env(args, f"b866f-env-cek-restore-{stamp}.img")
+        os.remove(f"b866f-env-cek-restore-{stamp}.img")
+        if check != d:
+            sys.exit("GAGAL verifikasi restore: env di box != file backup")
         print("Env asli dikembalikan. Reboot box untuk kembali ke perilaku pabrik.")
         return
 
@@ -117,6 +141,11 @@ def main():
         os.remove(backup)
         print("Hook boot USB: " + ("TERPASANG" if hooked else "belum terpasang"))
         return
+    if not args.yes:
+        os.remove(backup)
+        print(f"[DRY-RUN] Perangkat B866F terverifikasi (hook saat ini: {'TERPASANG' if hooked else 'belum'}). "
+              "Tambahkan '--yes' untuk menulis hook ke /dev/block/env.")
+        return
     print(f"Backup env asli: {backup}  (SIMPAN file ini!)")
     failed = any(e is not None and e.get(b"b866f_fail") == b"2" for e in envs)
     if hooked and not failed:
@@ -129,7 +158,8 @@ def main():
         env = envs[i] if envs[i] is not None else dict(envs[1 - i])
         env[b"b866f_usbtry"] = USBTRY.encode()
         if HOOK not in env.get(b"preboot", b""):
-            env[b"preboot"] = env.get(b"preboot", b"") + HOOK
+            pre = env.get(b"preboot", b"")
+            env[b"preboot"] = pre + (b"" if pre.endswith((b";", b" ")) or not pre else b";") + HOOK
         for k in (b"b866f_tried", b"b866f_fail", b"b866f_tok", b"b866f_fresh"):
             env.pop(k, None)
         d[o:o + ENV_SIZE] = build_env(env)

@@ -6,18 +6,26 @@ TELEGRAM_ALLOWED_IDS (pisah koma). Tanpa secret di kode, tanpa shell=True.
 Perintah: /status /suhu /ip /services /log /restart_adguard
           /restart_tailscale /help
 """
+import fcntl
 import json
 import os
 import platform
+import re
 import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
 VERSION = "1.0.0"
 RESTARTABLE = {"restart_adguard": "AdGuardHome", "restart_tailscale": "tailscaled"}
+_TOKEN_RE = re.compile(r"bot\d{5,15}:[A-Za-z0-9_-]{20,}")
+
+
+def redact(text):
+    return _TOKEN_RE.sub("bot<REDACTED>", str(text or ""))
 
 
 def run(cmd, timeout=10):
@@ -121,7 +129,7 @@ def services_text():
 def log_text():
     rc, out, err = run(["journalctl", "-p", "err", "-n", "10", "--no-pager"], timeout=15)
     body = out or err or "(kosong / butuh root)"
-    return "📜 Log error terakhir\n" + body[-3000:]
+    return "📜 Log error terakhir\n" + redact(body)[-3000:]
 
 
 def restart_service(unit):
@@ -175,7 +183,7 @@ class Bot:
         try:
             self.api("sendMessage", chat_id=chat_id, text=text)
         except Exception as e:
-            print(f"send gagal: {e}", file=sys.stderr)
+            print(f"send gagal: {redact(e)}", file=sys.stderr)
 
     def check_temp_alert(self):
         thr = os.environ.get("STB_TEMP_ALERT_C", "")
@@ -188,6 +196,13 @@ class Bot:
                 self.send(uid, f"⚠️ STB Farhan panas: {t:.1f}°C (batas {thr}°C)")
 
     def poll(self):
+        # Buang antrean perintah lama saat daemon baru menyala agar /restart_* basi tidak tereksekusi
+        try:
+            init_updates = self.api("getUpdates", offset=-1, timeout=5).get("result", [])
+            if init_updates:
+                self.offset = init_updates[-1]["update_id"] + 1
+        except Exception:
+            pass
         while True:
             try:
                 resp = self.api("getUpdates", offset=self.offset, timeout=30)
@@ -195,13 +210,17 @@ class Bot:
                     self.offset = upd["update_id"] + 1
                     msg = upd.get("message") or {}
                     uid = (msg.get("from") or {}).get("id")
+                    chat = msg.get("chat") or {}
                     text = msg.get("text") or ""
-                    if uid not in self.allowed:
-                        continue  # diam ke orang asing
-                    self.send(msg["chat"]["id"], handle(text))
+                    if uid not in self.allowed or chat.get("type") != "private":
+                        continue  # wajib DM dari akun whitelist agar /log tidak bocor ke grup
+                    self.send(chat["id"], handle(text))
                 self.check_temp_alert()
+            except urllib.error.HTTPError as e:
+                print(f"poll HTTP error ({e.code}): {redact(e)}", file=sys.stderr)
+                time.sleep(30 if e.code in (409, 429) else 5)
             except Exception as e:
-                print(f"poll error: {e}", file=sys.stderr)
+                print(f"poll error: {redact(e)}", file=sys.stderr)
                 time.sleep(5)
 
 
@@ -225,6 +244,12 @@ def main(argv):
         print("Set env TELEGRAM_BOT_TOKEN dan TELEGRAM_ALLOWED_IDS dulu. "
               "Lihat docs/stb-farhan-bot.md", file=sys.stderr)
         return 2
+    lock_f = open("/tmp/stb_farhan_bot.lock", "w")
+    try:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Instance stb_farhan_bot lain sudah berjalan (cegah HTTP 409).", file=sys.stderr)
+        return 1
     print("STB Farhan bot jalan, whitelist:", len(allowed), "akun")
     Bot(token, allowed).poll()
     return 0

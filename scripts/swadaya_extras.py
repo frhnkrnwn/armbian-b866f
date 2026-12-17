@@ -11,20 +11,25 @@ import re
 
 EXTRAS_VERSION = "1.2.0"
 
-def run_cmd(cmd, check=True, capture=False):
+def run_cmd(cmd, check=True, capture=False, timeout=300):
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
     if capture:
         try:
-            res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=check)
+            res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=check, env=env, timeout=timeout)
             return res.stdout.strip()
         except subprocess.CalledProcessError as e:
             return e.stdout.strip() + "\n" + e.stderr.strip()
+        except subprocess.TimeoutExpired:
+            return "ERROR: command timed out"
     else:
-        env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
         try:
-            return subprocess.run(cmd, stdin=subprocess.DEVNULL, check=check, env=env).returncode
+            return subprocess.run(cmd, stdin=subprocess.DEVNULL, check=check, env=env, timeout=timeout).returncode
         except subprocess.CalledProcessError as e:
             print(f"[ERROR] Perintah gagal ({e.returncode}): {' '.join(cmd)}")
             return e.returncode
+        except subprocess.TimeoutExpired:
+            print(f"[ERROR] Perintah timeout ({timeout}s): {' '.join(cmd)}")
+            return 124
         except FileNotFoundError:
             print(f"[ERROR] Perintah tidak ditemukan: {cmd[0]}")
             return 127
@@ -37,14 +42,15 @@ def apt_install(*pkgs):
     return must(["apt-get", "update"]) and must(["apt-get", "install", "-y", *pkgs])
 
 def root_device():
+    found = ""
     try:
         for line in open("/proc/mounts"):
             parts = line.split()
-            if len(parts) > 1 and parts[1] == "/":
-                return os.path.realpath(parts[0]) if parts[0].startswith("/dev/") else parts[0]
+            if len(parts) >= 3 and parts[1] == "/" and parts[2] != "rootfs":
+                found = os.path.realpath(parts[0]) if parts[0].startswith("/dev/") else parts[0]
     except OSError:
         pass
-    return ""
+    return found
 
 def check_root():
     if os.geteuid() != 0:
@@ -115,7 +121,9 @@ def cmd_governor(args):
         if "--yes" not in args:
             print(f"[Dry-Run] Akan mengubah governor ke: {target_gov}")
             return
-        
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", target_gov):
+            print(f"[ERROR] Nama governor tidak valid: {target_gov!r}")
+            return
         if avail and target_gov not in avail.split():
             print(f"[ERROR] Governor '{target_gov}' tidak tersedia. Pilihan: {avail}")
             return
@@ -131,7 +139,7 @@ def cmd_governor(args):
         if failed:
             print("[ERROR] Sebagian core gagal diubah, berhenti.")
             return
-        unit = "[Unit]\nDescription=Swadaya CPU governor\nAfter=multi-user.target\n[Service]\nType=oneshot\n"
+        unit = "[Unit]\nDescription=Swadaya CPU governor\nAfter=multi-user.target\nConditionPathExists=/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor\n[Service]\nType=oneshot\n"
         for g_path in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor"):
             unit += f"ExecStart=/bin/sh -c 'echo {target_gov} > {g_path}'\n"
         unit += "[Install]\nWantedBy=multi-user.target\n"
@@ -399,15 +407,36 @@ def cmd_protect_emmc(args):
         print("[ERROR] Root bukan USB /dev/sdXN. Rule mmcblk DITOLAK biar tidak mengunci root sendiri.")
         return
     if "--yes" not in args:
-        print("[Dry-Run] Akan pasang udev rule eMMC (mmcblk) read-only + ignore automount.")
+        print("[Dry-Run] Akan kunci blockdev --setro pada eMMC internal (non-removable/MMC/boot0) + udev UDISKS_IGNORE.")
         return
+    for line in open("/proc/mounts"):
+        if line.startswith("/dev/mmcblk"):
+            print(f"[ERROR] Partisi MMC sedang ter-mount ({line.split()[0]}); batalkan demi keamanan eMMC!")
+            sys.exit(1)
+    locked = 0
+    for sys_p in sorted(glob.glob("/sys/class/block/mmcblk*")):
+        kname = os.path.basename(sys_p)
+        if kname.endswith("rpmb"):
+            continue
+        base = re.sub(r"(boot\d+|p\d+)$", "", kname)
+        has_boot = os.path.exists(f"/sys/class/block/{base}boot0") or os.path.exists(f"/sys/class/block/{base}/{base}boot0")
+        dtype = open(f"/sys/class/block/{base}/device/type").read().strip().upper() if os.path.exists(f"/sys/class/block/{base}/device/type") else ""
+        rem = open(f"/sys/class/block/{base}/removable").read().strip() if os.path.exists(f"/sys/class/block/{base}/removable") else "0"
+        if dtype == "SD" and rem == "1" and not has_boot:
+            continue  # jangan kunci MicroSD eksternal
+        dev = f"/dev/{kname}"
+        if os.path.exists(dev) and not os.path.islink(dev):
+            if not must(["blockdev", "--setro", dev]) or run_cmd(["blockdev", "--getro", dev], check=False, capture=True) != "1":
+                print(f"[ERROR] Gagal mengunci/verifikasi Read-Only pada {dev}!")
+                sys.exit(1)
+            locked += 1
     with open("/etc/udev/rules.d/99-swadaya-protect-emmc.rules", "w") as f:
-        f.write('KERNEL=="mmcblk*", SUBSYSTEM=="block", ATTR{ro}="1", ENV{UDISKS_IGNORE}="1"\n')
+        f.write('ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="mmcblk*", ATTR{removable}=="0", ENV{UDISKS_IGNORE}="1", RUN+="/usr/sbin/blockdev --setro /dev/%k"\n')
     if not must(["udevadm", "control", "--reload-rules"]):
         print("[ERROR] udev rule tertulis tapi reload gagal, berlaku setelah reboot.")
         return
     run_cmd(["udevadm", "trigger", "--subsystem-match=block"], check=False)
-    print("[OK] eMMC internal dikunci read-only. EBS/Android aman dari salah tulis.")
+    print(f"[OK] eMMC internal terverifikasi Read-Only ({locked} node blok dikunci via blockdev --setro).")
 
 def cmd_self_test(args):
     print("=== Self-Test Swadaya Extras ===")
@@ -446,6 +475,13 @@ def main():
             print(f"[ERROR] --yes khusus aarch64 (B866F), mesin ini {os.uname().machine}. Dibatalkan.")
             sys.exit(1)
         check_root()
+        try:
+            compat = open("/sys/firmware/devicetree/base/compatible", "rb").read().replace(b"\x00", b" ").decode("ascii", "ignore").lower()
+            model = open("/sys/firmware/devicetree/base/model", "rb").read().replace(b"\x00", b" ").decode("ascii", "ignore").lower() if os.path.exists("/sys/firmware/devicetree/base/model") else ""
+        except OSError:
+            sys.exit("[ERROR] Fail-closed: /sys/firmware/devicetree/base/compatible tidak terbaca.")
+        if "amlogic,s4" not in compat:
+            sys.exit("[ERROR] Fail-closed: Model bukan S905Y4/S4 (non-S4 ditolak).")
 
     commands = {
         "motd": cmd_motd,

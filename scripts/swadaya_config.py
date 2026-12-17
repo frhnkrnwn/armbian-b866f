@@ -17,6 +17,23 @@ CONFIG_VERSION = "1.2.0"
 def is_root():
     return os.geteuid() == 0
 
+def _verify_board_and_usb():
+    try:
+        compat = open("/sys/firmware/devicetree/base/compatible", "rb").read().replace(b"\x00", b" ").decode("ascii", "ignore").lower()
+        model = open("/sys/firmware/devicetree/base/model", "rb").read().replace(b"\x00", b" ").decode("ascii", "ignore").lower() if os.path.exists("/sys/firmware/devicetree/base/model") else ""
+    except OSError:
+        return False, "Fail-closed: /sys/firmware/devicetree/base/compatible tidak dapat dibaca."
+    if "amlogic,s4" not in compat:
+        return False, f"Fail-closed: Perangkat bukan S905Y4/S4 ({model.strip() or compat.strip()})."
+    root_src = ""
+    for line in open("/proc/mounts"):
+        p = line.split()
+        if len(p) >= 3 and p[1] == "/" and p[2] != "rootfs":
+            root_src = os.path.realpath(p[0]) if p[0].startswith("/dev/") else p[0]
+    if not root_src.startswith("/dev/sd") or "mmcblk" in root_src:
+        return False, f"Fail-closed: Rootfs bukan USB ({root_src}); mutasi ditolak demi keamanan eMMC."
+    return True, "OK"
+
 def check_env(action_name, require_yes=True):
     if platform.machine() != "aarch64":
         print(f"[ERROR] {action_name} khusus arsitektur aarch64 (ZTE B866F).")
@@ -24,17 +41,21 @@ def check_env(action_name, require_yes=True):
     if not is_root():
         print(f"[ERROR] {action_name} membutuhkan hak akses root.")
         return False
+    ok_hw, msg_hw = _verify_board_and_usb()
+    if not ok_hw:
+        print(f"[ERROR] {action_name}: {msg_hw}")
+        return False
     if require_yes and "--yes" not in sys.argv:
         print(f"[INFO] Mode dry-run / simulasi untuk: {action_name}")
         print("[INFO] Tambahkan argumen '--yes' untuk eksekusi nyata.")
         return False
     return True
 
-def run_cmd(cmd, check=True):
+def run_cmd(cmd, check=True, timeout=300):
     print(f"[EXEC] {' '.join(cmd)}")
     env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
     try:
-        res = subprocess.run(cmd, check=check, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        res = subprocess.run(cmd, check=check, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, timeout=timeout)
         if res.returncode != 0 and res.stderr.strip():
             print(f"[ERROR] {res.stderr.strip()[-500:]}")
         return res.returncode == 0, res.stdout.strip(), res.stderr.strip()
@@ -46,6 +67,9 @@ def run_cmd(cmd, check=True):
     except FileNotFoundError:
         print(f"[ERROR] Perintah tidak ditemukan: {cmd[0]}")
         return False, "", "not found"
+    except subprocess.TimeoutExpired:
+        print(f"[ERROR] Perintah melewati batas waktu ({timeout}s): {' '.join(cmd)}")
+        return False, "", "timeout"
 
 def report(ok, label):
     print(f"[SUCCESS] {label} berhasil." if ok else f"[ERROR] {label} GAGAL, lihat pesan di atas.")
@@ -150,7 +174,7 @@ def cmd_network(args):
                 print(f"[INFO] Konfigurasi lama dipulihkan dari {backup_path}")
             else:
                 with open(target_path, "w") as f:
-                    f.write("[Match]\nName=eth*\n\n[Network]\nDHCP=yes\n")
+                    f.write("[Match]\nName=eth* end*\n\n[Network]\nDHCP=yes\n")
                 print("[INFO] Tidak ada backup, ditulis konfigurasi DHCP standar.")
             ok, _, _ = run_cmd(["systemctl", "restart", "systemd-networkd"])
             report(ok, "Kembali ke DHCP")
@@ -276,7 +300,7 @@ def cmd_update():
         return
     print("[INFO] Melakukan apt update & upgrade...")
     ok1, _, _ = run_cmd(["apt-get", "update"])
-    ok2 = run_cmd(["apt-get", "upgrade", "-y"])[0] if ok1 else False
+    ok2 = run_cmd(["apt-get", "upgrade", "-y", "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"], timeout=900)[0] if ok1 else False
     report(ok1 and ok2, "Pembaruan sistem")
 
 def install_docker():
@@ -379,6 +403,7 @@ def install_jellyfin():
         os.unlink(tmp.name)
 
 def cmd_install(args):
+    args = [a for a in args if a != "--yes"]
     if not args:
         print("Pilihan install: docker, casaos, adguard, tailscale, samba, syncthing, jellyfin")
         return
@@ -425,7 +450,10 @@ def cmd_backup():
     backup_file = f"/root/swadaya_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.tar.gz"
     print(f"[INFO] Membuat arsip backup ke {backup_file}...")
     targets = [t for t in ["/etc/systemd/network", "/etc/hostname", "/etc/hosts", "/etc/ssh/sshd_config"] if os.path.exists(t)]
+    old_umask = os.umask(0o077)
     ok, _, _ = run_cmd(["tar", "-czf", backup_file] + targets, check=False)
+    os.umask(old_umask)
+    if os.path.exists(backup_file): os.chmod(backup_file, 0o600)
     if report(ok and os.path.exists(backup_file), "Backup config"):
         print(f"[INFO] Backup tersimpan di {backup_file}")
 
@@ -532,6 +560,9 @@ def interactive_menu():
 
 def main():
     if len(sys.argv) < 2:
+        if not sys.stdin.isatty():
+            print("[ERROR] Tanpa argumen membutuhkan terminal interaktif (TTY). Lihat --help.", file=sys.stderr)
+            sys.exit(2)
         interactive_menu()
         return
 

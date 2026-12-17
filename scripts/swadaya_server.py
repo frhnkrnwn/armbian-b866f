@@ -31,6 +31,31 @@ HOSTNAME_WANT = "swadaya-server"
 TIMEZONE_WANT = "Asia/Jakarta"
 
 
+def verify_b866f_usb_guard() -> Tuple[bool, str]:
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return False, "Wajib dijalankan sebagai root (UID 0)."
+    if platform.machine() not in ("aarch64", "arm64"):
+        return False, f"Arsitektur tidak didukung ({platform.machine()}), wajib aarch64."
+    compat_p = Path("/sys/firmware/devicetree/base/compatible")
+    model_p = Path("/sys/firmware/devicetree/base/model")
+    if not compat_p.is_file():
+        return False, "Fail-closed: /sys/firmware/devicetree/base/compatible tidak terbaca."
+    compat = compat_p.read_bytes().replace(b"\x00", b" ").decode("ascii", "ignore").lower()
+    model = model_p.read_bytes().replace(b"\x00", b" ").decode("ascii", "ignore").lower() if model_p.is_file() else ""
+    if "amlogic,s4" not in compat:
+        return False, f"Fail-closed: SoC bukan amlogic,s4 ({compat.strip()})."
+    root_src = ""
+    for line in Path("/proc/mounts").read_text("utf-8", errors="ignore").splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == "/" and parts[2] != "rootfs":
+            root_src = os.path.realpath(parts[0]) if parts[0].startswith("/dev/") else parts[0]
+    if not root_src.startswith("/dev/") or "mmcblk" in root_src:
+        return False, f"Fail-closed: Rootfs bukan USB ({root_src}); mutasi ditolak demi keamanan eMMC."
+    kname = re.sub(r"\d+$", "", Path(root_src).name)
+    if "usb" not in os.path.realpath(f"/sys/class/block/{kname}").lower():
+        return False, f"Fail-closed: Disk induk {kname} bukan transport USB."
+    return True, "OK"
+
 def run_cmd(cmd: List[str], timeout: int = 5, env: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
     """Menjalankan subprocess secara aman tanpa shell=True."""
     merged_env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
@@ -387,11 +412,9 @@ def cmd_install(args: argparse.Namespace) -> int:
         print("[DRY-RUN] Eksekusi asli hanya di Debian arm64/aarch64 sebagai root.")
         return 0
 
-    if not hasattr(os, "geteuid") or os.geteuid() != 0:
-        print("[GAGAL] Perintah install wajib dijalankan sebagai root (sudo).", file=sys.stderr)
-        return 1
-    if platform.machine() not in ["aarch64", "arm64"]:
-        print(f"[GAGAL] Arsitektur tidak didukung: {platform.machine()}. Wajib arm64/aarch64.", file=sys.stderr)
+    guard_ok, guard_msg = verify_b866f_usb_guard()
+    if not guard_ok:
+        print(f"[GAGAL] {guard_msg}", file=sys.stderr)
         return 1
 
     print("=== MEMULAI EKSEKUSI INSTALASI FASE 1 ===")
@@ -451,8 +474,10 @@ def cmd_install(args: argparse.Namespace) -> int:
     if code != 0:
         print(f"[!] Install OpenSSH gagal: {err}", file=sys.stderr)
         return 1
-    run_cmd(["systemctl", "enable", "--now", "ssh"], timeout=60)
-    run_cmd(["systemctl", "enable", "--now", "sshd"], timeout=60)
+    rc_ssh, _, err_ssh = run_cmd(["systemctl", "enable", "--now", "ssh"], timeout=60)
+    if rc_ssh != 0:
+        print(f"[!] Gagal mengaktifkan service ssh: {err_ssh}", file=sys.stderr)
+        return 1
     print("[+] SSH Server selesai.")
 
     if args.tailscale:
@@ -464,7 +489,10 @@ def cmd_install(args: argparse.Namespace) -> int:
             if code != 0:
                 print(f"[!] Installer Tailscale gagal: {err}", file=sys.stderr)
                 return 1
-        run_cmd(["systemctl", "enable", "--now", "tailscaled"], timeout=60)
+        rc_ts, _, err_ts = run_cmd(["systemctl", "enable", "--now", "tailscaled"], timeout=60)
+        if rc_ts != 0:
+            print(f"[!] Gagal mengaktifkan tailscaled: {err_ts}", file=sys.stderr)
+            return 1
         print("[+] Tailscale aktif, login tetap manual: tailscale up --ssh")
     else:
         print("[*] Lewati instalasi Tailscale (flag --tailscale tidak disertakan).")
@@ -485,7 +513,10 @@ def cmd_install(args: argparse.Namespace) -> int:
             if code != 0:
                 print(f"[!] Installer AdGuard Home gagal: {err}", file=sys.stderr)
                 return 1
-        run_cmd(["systemctl", "enable", "--now", "AdGuardHome"], timeout=60)
+        rc_ag, _, err_ag = run_cmd(["systemctl", "enable", "--now", "AdGuardHome"], timeout=60)
+        if rc_ag != 0:
+            print(f"[!] Gagal mengaktifkan AdGuardHome: {err_ag}", file=sys.stderr)
+            return 1
         print("[+] AdGuard Home selesai, setup web tetap manual.")
     else:
         print("[*] Lewati instalasi AdGuard Home (flag --adguard tidak disertakan).")
@@ -495,15 +526,24 @@ def cmd_install(args: argparse.Namespace) -> int:
 
 
 def cmd_backup(args: argparse.Namespace) -> int:
-    targets = ["/etc/ssh", "/opt/AdGuardHome/AdGuardHome.yaml", "/etc/tailscale"]
+    targets = ["/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d", "/opt/AdGuardHome/AdGuardHome.yaml"]
     existing_targets = [t for t in targets if Path(t).exists()]
 
     if not existing_targets:
-        print("[GAGAL] Tidak ada folder target backup yang ditemukan (/etc/ssh, /opt/AdGuardHome, /etc/tailscale).", file=sys.stderr)
+        print("[GAGAL] Tidak ada target konfigurasi backup yang ditemukan.", file=sys.stderr)
         return 1
 
-    if str(Path(args.dest).resolve()).startswith("/boot"):
-        print("[GAGAL] Tujuan backup di /boot (FAT32) ditolak, bisa memenuhi partisi boot.", file=sys.stderr)
+    resolved_dest = Path(args.dest).resolve()
+    boot_real = Path("/boot").resolve()
+    if resolved_dest == boot_real or boot_real in resolved_dest.parents or "mmcblk" in str(resolved_dest):
+        print("[GAGAL] Tujuan backup di /boot (FAT32) atau mmcblk ditolak.", file=sys.stderr)
+        return 1
+    if not getattr(args, "yes", False):
+        print(f"[DRY-RUN] Akan membackup {existing_targets} ke {resolved_dest} (mode 0600). Tambahkan --yes.")
+        return 0
+    guard_ok, guard_msg = verify_b866f_usb_guard()
+    if not guard_ok:
+        print(f"[GAGAL] {guard_msg}", file=sys.stderr)
         return 1
     dest_dir = Path(args.dest)
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -517,7 +557,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
         fd = os.open(backup_filename, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as raw, tarfile.open(fileobj=raw, mode="w:gz") as tar:
             for t in existing_targets:
-                tar.add(t, arcname=os.path.basename(t))
+                tar.add(t, arcname=t.lstrip("/"))
         os.chmod(backup_filename, 0o600)
         print(f"[+] Backup berhasil dibuat: {backup_filename}")
         return 0
@@ -531,14 +571,19 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
     allow_lan: bool = False
 
     def do_GET(self) -> None:
+        if "?" in self.path and "token=" in self.path.lower():
+            self.send_error(400, "Token di parameter URL ditolak demi keamanan; gunakan header Authorization: Bearer.")
+            return
         client_ip = self.client_address[0]
         is_local = client_ip in ["127.0.0.1", "::1", "localhost"]
-
-        forwarded = bool(self.headers.get("X-Forwarded-For") or self.headers.get("X-Real-IP"))
+        host_hdr = (self.headers.get("Host") or "").split(":", 1)[0].strip("[]").lower()
+        proxy_hdrs = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+                      "x-real-ip", "via", "cf-connecting-ip")
+        forwarded = any(self.headers.get(h) for h in proxy_hdrs) or host_hdr not in ("127.0.0.1", "::1", "localhost")
         if forwarded:
             is_local = False  # di belakang reverse proxy, 127.0.0.1 bukan bukti lokal
         if not is_local:
-            if not self.allow_lan and not forwarded:
+            if not self.allow_lan:
                 self.send_error(403, "Akses ditolak: Dashboard hanya mengizinkan localhost.")
                 return
             if not self.token:
@@ -548,17 +593,7 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             auth_header = self.headers.get("X-Token", "")
             if not auth_header and self.headers.get("Authorization", "").startswith("Bearer "):
                 auth_header = self.headers.get("Authorization")[7:]
-            query_token = ""
-            if "?" in self.path:
-                from urllib.parse import parse_qs, urlparse
-                parsed = urlparse(self.path)
-                qs = parse_qs(parsed.query)
-                query_token = qs.get("token", [""])[0]
-
-            if not (
-                hmac.compare_digest(auth_header, self.token or "")
-                or hmac.compare_digest(query_token, self.token or "")
-            ):
+            if not hmac.compare_digest(auth_header, self.token or ""):
                 self.send_error(401, "Unauthorized: Token akses tidak valid.")
                 return
 
@@ -813,6 +848,7 @@ def main() -> int:
         default="./swadaya-backup",
         help="Folder tujuan backup (default: ./swadaya-backup)",
     )
+    p_backup.add_argument("--yes", action="store_true", help="Konfirmasi eksekusi backup")
     p_backup.set_defaults(func=cmd_backup)
 
     p_dash = subparsers.add_parser(
