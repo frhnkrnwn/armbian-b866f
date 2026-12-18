@@ -85,6 +85,7 @@ def lan_ip():
         return ips[0]
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(10)
         s.connect(("192.168.100.1", 80))
         ip = s.getsockname()[0]
         s.close()
@@ -244,7 +245,13 @@ def main(argv):
         print("Set env TELEGRAM_BOT_TOKEN dan TELEGRAM_ALLOWED_IDS dulu. "
               "Lihat docs/stb-farhan-bot.md", file=sys.stderr)
         return 2
-    lock_f = open("/tmp/stb_farhan_bot.lock", "w")
+    # /run bila root: /tmp mode "w" rawan EACCES (fs.protected_regular=2) dan symlink.
+    lock_path = "/run/stb_farhan_bot.lock" if os.geteuid() == 0 else "/tmp/stb_farhan_bot.lock"
+    try:
+        lock_f = open(lock_path, "a")
+    except OSError as e:
+        print(f"Lockfile {lock_path} tidak bisa dibuka: {e}", file=sys.stderr)
+        return 1
     try:
         fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:

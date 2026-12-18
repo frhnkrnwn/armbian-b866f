@@ -60,6 +60,17 @@ def check_root():
 def is_arm64():
     return os.uname().machine == "aarch64"
 
+def _is_b866v2fa(*texts):
+    """True bila teks identitas menunjuk B866V2FA (juga amlogic,s4, wajib ditolak di script B866F)."""
+    norm = re.sub(r"[-_\s]+", "", " ".join(texts).lower())
+    return "b866v2" in norm or "v2fa" in norm
+
+def _boot_config_text():
+    try:
+        return open("/boot/boot.config", encoding="utf-8", errors="ignore").read()
+    except OSError:
+        return ""
+
 def banner():
     print("=" * 60)
     print(" ZT-B866F Swadaya Extras (Debian 13, ARM64, RAM 2GB, USB Boot)")
@@ -407,7 +418,7 @@ def cmd_protect_emmc(args):
         print("[ERROR] Root bukan USB /dev/sdXN. Rule mmcblk DITOLAK biar tidak mengunci root sendiri.")
         return
     if "--yes" not in args:
-        print("[Dry-Run] Akan kunci blockdev --setro pada eMMC internal (non-removable/MMC/boot0) + udev UDISKS_IGNORE.")
+        print("[Dry-Run] Akan kunci blockdev --setro pada eMMC internal (type MMC/boot0; microSD type SD tidak dikunci) + udev UDISKS_IGNORE.")
         return
     for line in open("/proc/mounts"):
         if line.startswith("/dev/mmcblk"):
@@ -431,7 +442,9 @@ def cmd_protect_emmc(args):
                 sys.exit(1)
             locked += 1
     with open("/etc/udev/rules.d/99-swadaya-protect-emmc.rules", "w") as f:
-        f.write('ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="mmcblk*", ATTR{removable}=="0", ENV{UDISKS_IGNORE}="1", RUN+="/usr/sbin/blockdev --setro /dev/%k"\n')
+        # ATTRS{type} menelusuri parent mmc device: kena partisi eMMC (type MMC),
+        # microSD eksternal type SD tidak ikut terkunci. Atribut removable tidak ada di partisi.
+        f.write('ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="mmcblk*", ATTRS{type}=="MMC", ENV{UDISKS_IGNORE}="1", RUN+="/usr/sbin/blockdev --setro /dev/%k"\n')
     if not must(["udevadm", "control", "--reload-rules"]):
         print("[ERROR] udev rule tertulis tapi reload gagal, berlaku setelah reboot.")
         return
@@ -480,6 +493,8 @@ def main():
             model = open("/sys/firmware/devicetree/base/model", "rb").read().replace(b"\x00", b" ").decode("ascii", "ignore").lower() if os.path.exists("/sys/firmware/devicetree/base/model") else ""
         except OSError:
             sys.exit("[ERROR] Fail-closed: /sys/firmware/devicetree/base/compatible tidak terbaca.")
+        if _is_b866v2fa(compat, model, _boot_config_text()):
+            sys.exit("[ERROR] Fail-closed: terdeteksi B866V2FA (compat/model/boot.config); script khusus B866F ditolak.")
         if "amlogic,s4" not in compat:
             sys.exit("[ERROR] Fail-closed: Model bukan S905Y4/S4 (non-S4 ditolak).")
 

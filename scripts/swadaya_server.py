@@ -21,6 +21,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -29,6 +30,19 @@ from typing import Any, Dict, List, Optional, Tuple
 VERSION = "1.2.0"
 HOSTNAME_WANT = "swadaya-server"
 TIMEZONE_WANT = "Asia/Jakarta"
+
+
+def _is_b866v2fa(*texts: str) -> bool:
+    """True bila teks identitas menunjuk B866V2FA (juga amlogic,s4, wajib ditolak di script B866F)."""
+    norm = re.sub(r"[-_\s]+", "", " ".join(texts).lower())
+    return "b866v2" in norm or "v2fa" in norm
+
+
+def _boot_config_text() -> str:
+    try:
+        return Path("/boot/boot.config").read_text("utf-8", errors="ignore")
+    except OSError:
+        return ""
 
 
 def verify_b866f_usb_guard() -> Tuple[bool, str]:
@@ -42,6 +56,8 @@ def verify_b866f_usb_guard() -> Tuple[bool, str]:
         return False, "Fail-closed: /sys/firmware/devicetree/base/compatible tidak terbaca."
     compat = compat_p.read_bytes().replace(b"\x00", b" ").decode("ascii", "ignore").lower()
     model = model_p.read_bytes().replace(b"\x00", b" ").decode("ascii", "ignore").lower() if model_p.is_file() else ""
+    if _is_b866v2fa(compat, model, _boot_config_text()):
+        return False, "Fail-closed: terdeteksi B866V2FA (compat/model/boot.config); script khusus B866F ditolak."
     if "amlogic,s4" not in compat:
         return False, f"Fail-closed: SoC bukan amlogic,s4 ({compat.strip()})."
     root_src = ""
@@ -566,6 +582,17 @@ def cmd_backup(args: argparse.Namespace) -> int:
         return 1
 
 
+def parse_host_header(raw: str) -> str:
+    """Hostname dari header Host, aman IPv6: '[::1]:8488' -> '::1'."""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    try:
+        return (urllib.parse.urlsplit(f"//{raw}").hostname or "").lower()
+    except ValueError:
+        return ""
+
+
 class DashboardHandler(http.server.BaseHTTPRequestHandler):
     token: Optional[str] = None
     allow_lan: bool = False
@@ -576,26 +603,27 @@ class DashboardHandler(http.server.BaseHTTPRequestHandler):
             return
         client_ip = self.client_address[0]
         is_local = client_ip in ["127.0.0.1", "::1", "localhost"]
-        host_hdr = (self.headers.get("Host") or "").split(":", 1)[0].strip("[]").lower()
+        host_hdr = parse_host_header(self.headers.get("Host") or "")
         proxy_hdrs = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
                       "x-real-ip", "via", "cf-connecting-ip")
         forwarded = any(self.headers.get(h) for h in proxy_hdrs) or host_hdr not in ("127.0.0.1", "::1", "localhost")
         if forwarded:
             is_local = False  # di belakang reverse proxy, 127.0.0.1 bukan bukti lokal
-        if not is_local:
-            if not self.allow_lan:
-                self.send_error(403, "Akses ditolak: Dashboard hanya mengizinkan localhost.")
-                return
-            if not self.token:
-                self.send_error(403, "Akses ditolak: SWADAYA_DASHBOARD_TOKEN wajib diisi untuk akses LAN.")
-                return
-            
+        if not is_local and not self.allow_lan:
+            self.send_error(403, "Akses ditolak: Dashboard hanya mengizinkan localhost.")
+            return
+        if self.token:
+            # Token terisi = wajib dicek walau request lokal/proxy; bare Nginx
+            # proxy_pass ke 127.0.0.1 tidak boleh menembus auth.
             auth_header = self.headers.get("X-Token", "")
             if not auth_header and self.headers.get("Authorization", "").startswith("Bearer "):
                 auth_header = self.headers.get("Authorization")[7:]
-            if not hmac.compare_digest(auth_header, self.token or ""):
+            if not hmac.compare_digest(auth_header, self.token):
                 self.send_error(401, "Unauthorized: Token akses tidak valid.")
                 return
+        elif not is_local:
+            self.send_error(403, "Akses ditolak: SWADAYA_DASHBOARD_TOKEN wajib diisi untuk akses LAN.")
+            return
 
         if self.path.startswith("/api/status"):
             diag = collect_diagnostics()

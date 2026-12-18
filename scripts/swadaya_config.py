@@ -17,12 +17,25 @@ CONFIG_VERSION = "1.2.0"
 def is_root():
     return os.geteuid() == 0
 
+def _is_b866v2fa(*texts):
+    """True bila teks identitas menunjuk B866V2FA (juga amlogic,s4, wajib ditolak di script B866F)."""
+    norm = re.sub(r"[-_\s]+", "", " ".join(texts).lower())
+    return "b866v2" in norm or "v2fa" in norm
+
+def _boot_config_text():
+    try:
+        return open("/boot/boot.config", encoding="utf-8", errors="ignore").read()
+    except OSError:
+        return ""
+
 def _verify_board_and_usb():
     try:
         compat = open("/sys/firmware/devicetree/base/compatible", "rb").read().replace(b"\x00", b" ").decode("ascii", "ignore").lower()
         model = open("/sys/firmware/devicetree/base/model", "rb").read().replace(b"\x00", b" ").decode("ascii", "ignore").lower() if os.path.exists("/sys/firmware/devicetree/base/model") else ""
     except OSError:
         return False, "Fail-closed: /sys/firmware/devicetree/base/compatible tidak dapat dibaca."
+    if _is_b866v2fa(compat, model, _boot_config_text()):
+        return False, "Fail-closed: terdeteksi B866V2FA (compat/model/boot.config); script khusus B866F ditolak."
     if "amlogic,s4" not in compat:
         return False, f"Fail-closed: Perangkat bukan S905Y4/S4 ({model.strip() or compat.strip()})."
     root_src = ""
@@ -153,6 +166,19 @@ def cmd_info():
     print(f"CPU Temp       : {get_temp()}")
     print(f"Uptime         : {get_uptime()}")
 
+def _networkmanager_active():
+    _, nm_out, _ = run_cmd(["systemctl", "is-active", "NetworkManager"], check=False)
+    return nm_out.strip() == "active"
+
+def _cancel_networkd_if_nm():
+    """True bila penulisan networkd harus dibatalkan karena NetworkManager aktif."""
+    if _networkmanager_active():
+        print("[ERROR] NetworkManager aktif — penulisan systemd-networkd DIBATALKAN "
+              "(perebutan IP/routing, SSH bisa putus). Matikan NetworkManager dulu "
+              "(systemctl disable --now NetworkManager) atau atur IP lewat NetworkManager, lalu ulangi.")
+        return True
+    return False
+
 def cmd_network(args):
     print("=== NETWORK CONFIGURATION ===")
     _, ip_out, _ = run_cmd(["ip", "a"], check=False)
@@ -167,6 +193,8 @@ def cmd_network(args):
 
     if "--dhcp" in args:
         if not check_env("Kembalikan DHCP", require_yes=True):
+            return
+        if _cancel_networkd_if_nm():
             return
         try:
             if os.path.exists(backup_path):
@@ -205,10 +233,8 @@ def cmd_network(args):
             print("Contoh: network --static 192.168.100.50/24 192.168.100.1 192.168.100.1 --yes")
             return
 
-        _, nm_out, _ = run_cmd(["systemctl", "is-active", "NetworkManager"], check=False)
-        if nm_out.strip() == "active":
-            print("[PERINGATAN] NetworkManager aktif (mis. habis CasaOS) dan bisa bentrok dengan systemd-networkd.")
-            print("[PERINGATAN] Kalau IP statis tertimpa DHCP setelah reboot, matikan NM atau set eth unmanaged.")
+        if _cancel_networkd_if_nm():
+            return
         iface = lan_iface()
         mac = ""
         if iface:

@@ -60,7 +60,9 @@ def build_env(env):
 
 def read_env(args, out):
     tmp_f = f"{TMP}/b866f_env_{os.getpid()}.img"
-    su(args, f"rm -f {tmp_f} && test ! -L {tmp_f} && dd if=/dev/block/env of={tmp_f} bs=64k count=2 2>/dev/null && chmod 600 {tmp_f}")
+    # umask 077: file lahir mode 600; chown ke shell (2000) supaya adb pull bisa baca,
+    # mode 600 sesudahnya tetap menutup env dari app lain.
+    su(args, f"umask 077 && rm -f {tmp_f} && test ! -L {tmp_f} && dd if=/dev/block/env of={tmp_f} bs=64k count=2 2>/dev/null && chown 2000:2000 {tmp_f} && chmod 600 {tmp_f}")
     try:
         adb(args, "pull", tmp_f, out)
     finally:
@@ -117,8 +119,10 @@ def main():
 
     if args.restore:
         d = open(args.restore, "rb").read()
-        if len(d) != 2 * ENV_SIZE or parse_env(d[:ENV_SIZE]) is None or parse_env(d[ENV_SIZE:]) is None:
-            sys.exit("GAGAL: file backup tidak valid (ukuran/CRC kedua salinan)")
+        # Samakan dengan jalur install: satu salinan CRC valid cukup (backup pabrik
+        # bisa cuma satu salinan valid); tolak hanya bila KEDUA salinan invalid.
+        if len(d) != 2 * ENV_SIZE or (parse_env(d[:ENV_SIZE]) is None and parse_env(d[ENV_SIZE:]) is None):
+            sys.exit("GAGAL: file backup tidak valid (ukuran salah atau CRC kedua salinan tidak valid)")
         if not args.yes:
             print(f"[DRY-RUN] Backup {args.restore} tervalidasi. Tambahkan '--yes' untuk menulis ke /dev/block/env.")
             return
