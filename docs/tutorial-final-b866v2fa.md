@@ -1,4 +1,4 @@
-# Tutorial STB B866V2FA Farhan — PRA-TRIAL v1.3 - BELUM audit Gemini Carbon High terpisah, JANGAN klaim aman (dual boot eksperimen)
+# Tutorial STB B866V2FA Farhan — PRA-TRIAL v1.6 - audit ulang Gemini tiga file masih WAJIB, JANGAN klaim aman (dual boot eksperimen)
 
 ## Alat (tugas Farhan cuma ini)
 - STB B866V2FA + adaptor, kabel LAN colok ke Ruijie, HDMI monitor/TV, keyboard USB
@@ -7,7 +7,7 @@
 
 ## Urutan, jangan ada yang ke-skip
 1. Nyalakan STB, pastikan Android TV normal. Cek versi Android + root. Kerjakan SESUDAH B866F terbukti boot.
-2. Burn image `b866v2fa-server-v13-debian-trixie-6.18.64.img.xz` ke flashdisk pakai Rufus (mode DD Image). Pilih disk yang BENAR.
+2. Burn image `b866v2fa-server-v16-debian-trixie-6.18.64.img.xz` ke flashdisk pakai Rufus (mode DD Image). Pilih disk yang BENAR.
 3. Colok flashdisk port USB 1 + LAN + HDMI + keyboard.
 4. Boot: tahan reset ±7 detik sambil colok adaptor, atau ADB `reboot update`.
 5. Tunggu 60-120 detik (boot pertama bisa resize/reboot sendiri). Login `root` / `tvbox`, LANGSUNG ganti password sendiri, jangan kirim ke chat.
